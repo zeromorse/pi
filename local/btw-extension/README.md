@@ -19,6 +19,8 @@ pi 的 extension loader 明确支持符号链接目录项,imports(`@earendil-wor
 - `pi.registerCommand("btw")`:`/btw` slash 命令(带补全);空闲时 `pi.sendUserMessage` 正常发送,忙碌时跑侧问。
 - `pi.on("input")`:拦截无斜杠 `btw <message>` 形式;`event.streamingBehavior` 区分空闲(transform 剥前缀)与忙碌(handled + 侧问);`source !== "interactive"` 的输入(扩展注入/RPC)不拦截;其他任意输入清除上一次回答的 widget。
 - 侧问调用:`ctx.modelRegistry.streamSimple` + `convertToLlm(buildContextEntries())` 会话快照 + `ctx.getSystemPrompt()` 追加侧问指令;回答经 `ctx.ui.setWidget` 流式渲染(编辑器上方,截取尾部 15 行)。
+- mcli marker:侧问经 `ctx.modelRegistry.streamSimple` 的独立调用**不经过 `before_provider_request` 事件**(该钩子只挂在 agent 主循环的 streamFn 上,见 sdk.ts 的 transformProviderPayload),mcli-compat 的注入不生效,mcli 代理 400 "Request is not allowed"。修复:侧问 options 自带 `onPayload`,provider 为 mcli 时注入 Claude Code 标记,逻辑与 mcli-compat.ts 保持同步。
+- 错误显示:流错误协议把错误文本放在 `AssistantMessage.errorMessage` 而非 content text 块,error 事件优先读 `errorMessage`,否则 widget 只显示空的 `(error)` 无从排障。
 - 测试:`packages/coding-agent/test/btw-extension.test.ts`(经真实 discovery 加载,覆盖命令注册/前缀矩阵/source 过滤)。
 
 ## 修改后
