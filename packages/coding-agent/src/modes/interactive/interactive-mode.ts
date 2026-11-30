@@ -137,7 +137,7 @@ import { copyToClipboard, readClipboardFilePaths, readClipboardText } from "../.
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
 import { parseGitUrl } from "../../utils/git.ts";
 import { ensurePngTranscoder } from "../../utils/image-convert.ts";
-import { getCwdRelativePath, shortenHomePath } from "../../utils/paths.ts";
+import { getCwdRelativePath, pathsEqual, shortenHomePath } from "../../utils/paths.ts";
 import { getPiUserAgent } from "../../utils/pi-user-agent.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { loadAllHighlightLanguages } from "../../utils/syntax-highlight.ts";
@@ -1177,15 +1177,14 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Update terminal title with session name and cwd.
+	 * Update terminal title with the session name, falling back to the cwd when the session is unnamed.
 	 */
 	private updateTerminalTitle(): void {
-		const cwdBasename = path.basename(this.sessionManager.getCwd());
 		const sessionName = this.sessionManager.getSessionName();
 		if (sessionName) {
-			this.ui.terminal.setTitle(`${APP_TITLE} - ${sessionName} - ${cwdBasename}`);
+			this.ui.terminal.setTitle(`${APP_TITLE} - ${sessionName}`);
 		} else {
-			this.ui.terminal.setTitle(`${APP_TITLE} - ${cwdBasename}`);
+			this.ui.terminal.setTitle(`${APP_TITLE} - ${path.basename(this.sessionManager.getCwd())}`);
 		}
 	}
 
@@ -6086,6 +6085,14 @@ export class InteractiveMode {
 					renameSession: async (sessionFilePath: string, nextName: string | undefined) => {
 						const next = (nextName ?? "").trim();
 						if (!next) return;
+						// Renaming the live session through a newly opened manager would leave this session's entries
+						// stale, so the terminal title and footer would keep the old name. Go through the session so
+						// `session_info_changed` updates both.
+						const currentSessionFile = this.sessionManager.getSessionFile();
+						if (currentSessionFile && pathsEqual(currentSessionFile, sessionFilePath)) {
+							this.session.setSessionName(next);
+							return;
+						}
 						const mgr = SessionManager.open(sessionFilePath);
 						mgr.appendSessionInfo(next);
 					},
