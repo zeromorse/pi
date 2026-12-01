@@ -174,6 +174,11 @@ export interface TuiAltScreenOptions {
 	wheelScrollLines?: WheelScrollLines;
 	/** Capture mouse events for viewport scrolling and application-owned text selection. */
 	mouse?: boolean;
+	/**
+	 * Called when the user interacts in a way that suggests they are looking at the screen:
+	 * terminal focus returns, or the wheel scrolls. Used to clear unread state.
+	 */
+	onUserActivity?: () => void;
 	/** Style a non-current transcript search match. */
 	searchMatchStyle?: (text: string) => string;
 	/** Style the current transcript search match. */
@@ -252,6 +257,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private readonly onRightClickPaste?: () => void;
 	private copyOnSelect: boolean;
 	private readonly copySelection?: (text: string) => Promise<boolean | string>;
+	private readonly onUserActivity?: () => void;
 
 	constructor(
 		terminal: Terminal,
@@ -279,6 +285,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.onRightClickPaste = options.onRightClickPaste;
 		this.copyOnSelect = options.copyOnSelect ?? true;
 		this.copySelection = options.copySelection;
+		this.onUserActivity = options.onUserActivity;
 		this.addInputListener((data) => this.handleViewportInput(data));
 	}
 
@@ -714,10 +721,14 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.lastClick = undefined;
 			return { consume: true };
 		}
-		if (data === FOCUS_IN) return { consume: true };
+		if (data === FOCUS_IN) {
+			this.onUserActivity?.();
+			return { consume: true };
+		}
 
 		const wheelEvent = this.parseWheelEvent(data);
 		if (wheelEvent) {
+			this.onUserActivity?.();
 			const lines = this.wheelScroll.next(wheelEvent.direction, performance.now());
 			// SGR mouse button codes use bit 3 (value 8) for the Alt modifier.
 			const wheelDelta =

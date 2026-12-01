@@ -2312,3 +2312,25 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 });
+
+describe("TuiAltScreen onUserActivity", () => {
+	it("reports focus return and wheel scroll", () => {
+		const terminal = new VirtualTerminal(20, 4);
+		let activity = 0;
+		const tui = new TuiAltScreen(terminal, undefined, undefined, {
+			onUserActivity: () => {
+				activity++;
+			},
+		});
+		tui.addChild(new Text(Array.from({ length: 10 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0));
+		tui.start();
+
+		terminal.sendInput("\x1b[I");
+		assert.strictEqual(activity, 1);
+
+		terminal.sendInput("\x1b[<64;1;1M");
+		assert.strictEqual(activity, 2);
+
+		tui.stop();
+	});
+});

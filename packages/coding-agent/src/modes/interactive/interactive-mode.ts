@@ -532,6 +532,9 @@ export class InteractiveMode {
 	// Tool execution tracking: toolCallId -> component
 	private pendingTools = new Map<string, ToolExecutionComponent>();
 
+	// Terminal title state marker, scoped to the session that produced it so a switch drops it
+	private terminalTitleIndicator: { kind: "working" | "unread"; sessionId: string } | undefined = undefined;
+
 	// Tool output display state
 	private toolOutputDisplay: ToolOutputDisplay = SETTINGS_DEFAULTS.toolOutputDisplay;
 
@@ -661,6 +664,7 @@ export class InteractiveMode {
 			onRightClickPaste: this.onRightClickPaste,
 			fullscreenCopyOnSelect: this.settingsManager.getFullscreenCopyOnSelect(),
 			fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
+			onUserActivity: () => this.clearUnreadTerminalTitle(),
 		});
 		this.ui = createInteractiveTuiReference(() => this.renderer);
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
@@ -971,6 +975,7 @@ export class InteractiveMode {
 			onRightClickPaste: this.onRightClickPaste,
 			fullscreenCopyOnSelect: this.settingsManager.getFullscreenCopyOnSelect(),
 			fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
+			onUserActivity: () => this.clearUnreadTerminalTitle(),
 		});
 		nextUi.setClearOnShrink(clearOnShrink);
 		nextUi.onDebug = onDebug;
@@ -1178,14 +1183,34 @@ export class InteractiveMode {
 
 	/**
 	 * Update terminal title with the session name, falling back to the cwd when the session is unnamed.
+	 * Prefixes a state marker (working / unread) owned by the current session.
 	 */
 	private updateTerminalTitle(): void {
 		const sessionName = this.sessionManager.getSessionName();
-		if (sessionName) {
-			this.ui.terminal.setTitle(`${APP_TITLE} - ${sessionName}`);
-		} else {
-			this.ui.terminal.setTitle(`${APP_TITLE} - ${path.basename(this.sessionManager.getCwd())}`);
+		const base = sessionName
+			? `${APP_TITLE} - ${sessionName}`
+			: `${APP_TITLE} - ${path.basename(this.sessionManager.getCwd())}`;
+		let indicator = "";
+		if (this.terminalTitleIndicator?.sessionId === this.sessionManager.getSessionId()) {
+			indicator = this.terminalTitleIndicator.kind === "working" ? "⟳ " : "● ";
 		}
+		this.ui.terminal.setTitle(`${indicator}${base}`);
+	}
+
+	/**
+	 * Set the terminal title state marker. Scoped to the current session so a session switch drops the old one.
+	 */
+	private setTerminalTitleIndicator(kind: "working" | "unread" | undefined): void {
+		this.terminalTitleIndicator = kind ? { kind, sessionId: this.sessionManager.getSessionId() } : undefined;
+		this.updateTerminalTitle();
+	}
+
+	/**
+	 * Focus return or scrolling means the user is looking; clear the unread marker.
+	 */
+	private clearUnreadTerminalTitle(): void {
+		if (this.terminalTitleIndicator?.kind !== "unread") return;
+		this.setTerminalTitleIndicator(undefined);
 	}
 
 	/**
@@ -3566,6 +3591,7 @@ export class InteractiveMode {
 					this.defaultEditor.onEscape = this.retryEscapeHandler;
 					this.retryEscapeHandler = undefined;
 				}
+				this.setTerminalTitleIndicator("working");
 				break;
 
 			case "turn_start":
@@ -3816,6 +3842,7 @@ export class InteractiveMode {
 			case "agent_settled":
 				// The session records deferred user bash results when the run settles; show them there too.
 				this.flushPendingBashComponents();
+				this.setTerminalTitleIndicator("unread");
 				this.ui.requestRender();
 				await this.checkShutdownRequested();
 				break;

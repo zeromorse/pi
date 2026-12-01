@@ -284,6 +284,7 @@ describe("InteractiveMode pending user bash output", () => {
 			programStatus: { handleEvent: vi.fn() },
 			ui: { requestRender: vi.fn() },
 			showStatus: vi.fn(),
+			setTerminalTitleIndicator: vi.fn(),
 			checkShutdownRequested: vi.fn(async () => {}),
 			getAppKeyDisplay: () => "alt+up",
 			updateFooterDisplayIndicators: (
@@ -1615,5 +1616,47 @@ describe("InteractiveMode.showLoadedResources", () => {
 		const output = renderAll(fakeThis.loadedResourcesContainer);
 		expect(output).toContain("[Skill warnings]");
 		expect(output).not.toContain("[Skills]");
+	});
+});
+
+describe("InteractiveMode terminal title indicator", () => {
+	function createThis(sessionId = "s1") {
+		const setTitle = vi.fn();
+		const fakeThis: any = {
+			terminalTitleIndicator: undefined as { kind: "working" | "unread"; sessionId: string } | undefined,
+			ui: { terminal: { setTitle } },
+			sessionManager: {
+				getSessionName: () => "demo",
+				getCwd: () => "/tmp/project",
+				getSessionId: () => sessionId,
+			},
+		};
+		fakeThis.updateTerminalTitle = (InteractiveMode as any).prototype.updateTerminalTitle.bind(fakeThis);
+		return { fakeThis, setTitle };
+	}
+
+	test("prefixes working and unread markers for the current session", () => {
+		const { fakeThis, setTitle } = createThis("s1");
+		const proto = (InteractiveMode as any).prototype;
+
+		proto.setTerminalTitleIndicator.call(fakeThis, "working");
+		expect(setTitle).toHaveBeenLastCalledWith(expect.stringContaining("⟳ "));
+		expect(setTitle).toHaveBeenLastCalledWith(expect.stringContaining(" - demo"));
+
+		proto.setTerminalTitleIndicator.call(fakeThis, "unread");
+		expect(setTitle).toHaveBeenLastCalledWith(expect.stringContaining("● "));
+	});
+
+	test("drops the marker after a session switch or explicit reset", () => {
+		const { fakeThis, setTitle } = createThis("s2");
+		const proto = (InteractiveMode as any).prototype;
+
+		fakeThis.terminalTitleIndicator = { kind: "unread", sessionId: "s1" };
+		proto.updateTerminalTitle.call(fakeThis);
+		expect(setTitle).toHaveBeenLastCalledWith(expect.stringContaining(" - demo"));
+		expect(setTitle).not.toHaveBeenLastCalledWith(expect.stringContaining("● "));
+
+		proto.setTerminalTitleIndicator.call(fakeThis, undefined);
+		expect(setTitle).toHaveBeenLastCalledWith(expect.stringContaining(" - demo"));
 	});
 });
