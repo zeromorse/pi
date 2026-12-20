@@ -16,6 +16,7 @@ import type {
 	DefaultProjectTrust,
 	FullscreenExitOutput,
 	MermaidRenderingMode,
+	NoticeSettings,
 	PackageSource,
 	QuietStartup,
 	SessionShareDestination,
@@ -39,6 +40,7 @@ export type {
 	ImageSettings,
 	MarkdownSettings,
 	MermaidRenderingMode,
+	NoticeSettings,
 	PackageSource,
 	ProviderRetrySettings,
 	QuietStartup,
@@ -409,6 +411,20 @@ export class SettingsManager {
 			delete settings.websockets;
 		}
 
+		// Migrate showCacheMissNotices -> notices.*; keys already set in notices win
+		if (typeof settings.showCacheMissNotices === "boolean") {
+			const shown = settings.showCacheMissNotices;
+			const notices = typeof settings.notices === "object" && settings.notices !== null ? settings.notices : {};
+			settings.notices = {
+				cacheMisses: shown,
+				cacheWarming: shown,
+				compactionCosts: shown,
+				reasoningDrops: shown,
+				...notices,
+			};
+		}
+		delete settings.showCacheMissNotices;
+
 		// Migrate old skills object format to new array format
 		if (
 			"skills" in settings &&
@@ -686,6 +702,16 @@ export class SettingsManager {
 	setLastChangelogVersion(version: string): void {
 		this.globalSettings.lastChangelogVersion = version;
 		this.markModified("lastChangelogVersion");
+		this.save();
+	}
+
+	getRadiusIntroShown(): boolean {
+		return this.settings.radiusIntroShown === true;
+	}
+
+	setRadiusIntroShown(): void {
+		this.globalSettings.radiusIntroShown = true;
+		this.markModified("radiusIntroShown");
 		this.save();
 	}
 
@@ -986,10 +1012,6 @@ export class SettingsManager {
 		return this.settings.hideNarration ?? SETTINGS_DEFAULTS.hideNarration;
 	}
 
-	getShowCacheMissNotices(): boolean {
-		return this.settings.showCacheMissNotices ?? SETTINGS_DEFAULTS.showCacheMissNotices;
-	}
-
 	getExternalEditorCommand(): string {
 		const configuredEditor = this.settings.externalEditor;
 		if (typeof configuredEditor === "string" && configuredEditor.trim() !== "") {
@@ -1017,12 +1039,6 @@ export class SettingsManager {
 	setHideNarration(hide: boolean): void {
 		this.globalSettings.hideNarration = hide;
 		this.markModified("hideNarration");
-		this.save();
-	}
-
-	setShowCacheMissNotices(show: boolean): void {
-		this.globalSettings.showCacheMissNotices = show;
-		this.markModified("showCacheMissNotices");
 		this.save();
 	}
 
@@ -1086,16 +1102,6 @@ export class SettingsManager {
 	setCollapseChangelog(collapse: boolean): void {
 		this.globalSettings.collapseChangelog = collapse;
 		this.markModified("collapseChangelog");
-		this.save();
-	}
-
-	getEnableInstallTelemetry(): boolean {
-		return this.settings.enableInstallTelemetry ?? SETTINGS_DEFAULTS.enableInstallTelemetry;
-	}
-
-	setEnableInstallTelemetry(enabled: boolean): void {
-		this.globalSettings.enableInstallTelemetry = enabled;
-		this.markModified("enableInstallTelemetry");
 		this.save();
 	}
 
@@ -1475,6 +1481,17 @@ export class SettingsManager {
 		this.save();
 	}
 
+	getShowLinkUrls(): boolean {
+		return this.settings.markdown?.showLinkUrls ?? SETTINGS_DEFAULTS.markdown.showLinkUrls;
+	}
+
+	setShowLinkUrls(show: boolean): void {
+		this.globalSettings.markdown ??= {};
+		this.globalSettings.markdown.showLinkUrls = show;
+		this.markModified("markdown", "showLinkUrls");
+		this.save();
+	}
+
 	getWarnings(): WarningSettings {
 		return { ...(this.settings.warnings ?? {}) };
 	}
@@ -1482,6 +1499,18 @@ export class SettingsManager {
 	setWarnings(warnings: WarningSettings): void {
 		this.globalSettings.warnings = { ...warnings };
 		this.markModified("warnings");
+		this.save();
+	}
+
+	/** Which transcript notices to show, with defaults filled in. */
+	getNotices(): Required<NoticeSettings> {
+		return { ...SETTINGS_DEFAULTS.notices, ...this.settings.notices };
+	}
+
+	/** Show or hide one transcript notice. Writes only that key, so the other notices keep following their defaults. */
+	setNotice(key: keyof NoticeSettings, shown: boolean): void {
+		this.globalSettings.notices = { ...this.globalSettings.notices, [key]: shown };
+		this.markModified("notices", key);
 		this.save();
 	}
 }

@@ -273,25 +273,29 @@ export class TreeEntryPreview implements Component {
 
 		for (const section of this.sections) {
 			lines.push(theme.fg("borderAccent", `── ${section.header} ──`));
-			let body: string[];
+			let body: readonly string[];
 			switch (section.kind) {
 				case "markdown":
 					body = new Markdown(section.text, 0, 0, markdownTheme).render(contentWidth);
 					break;
-				case "code":
-					body = [];
+				case "code": {
+					const wrapped: string[] = [];
 					for (const highlighted of highlightCode(section.code, section.lang)) {
 						// Wrap highlighted lines instead of truncating so long tool
 						// arguments (e.g. embedded file contents) stay fully visible
-						body.push(...wrapTextWithAnsi(highlighted, contentWidth));
+						wrapped.push(...wrapTextWithAnsi(highlighted, contentWidth));
 					}
+					body = wrapped;
 					break;
-				case "plain":
-					body = [];
+				}
+				case "plain": {
+					const wrapped: string[] = [];
 					for (const raw of section.text.split(/\r\n|\r|\n/)) {
-						body.push(...(raw.trim() === "" ? [""] : wrapTextWithAnsi(raw, contentWidth)));
+						wrapped.push(...(raw.trim() === "" ? [""] : wrapTextWithAnsi(raw, contentWidth)));
 					}
+					body = wrapped;
 					break;
+				}
 			}
 			for (const line of body) {
 				lines.push(truncateToWidth(`${indent}${line}`, width));

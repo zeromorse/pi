@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { once } from "node:events";
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { utimesSync } from "node:fs";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { contentHash, LoadedModules } from "../../src/hosts/dev-modules.ts";
 import { type DevModule, parseDevModules } from "../../src/runtime/dev-protocol.ts";
 import { poll } from "./helpers.ts";
@@ -60,14 +62,10 @@ test("load hooks hash actual project/workspace sources; only loaded content chan
 	child.on("message", (message) => {
 		modules = parseDevModules(message) ?? modules;
 	});
-	await poll(
-		() => {
-			assert.equal(child.exitCode, null, errors);
-			return modules.some(({ file }) => file === runtime) && modules.some(({ file }) => file === workspace);
-		},
-		5000,
-		"loaded module report",
-	);
+	await poll(() => {
+		assert.equal(child.exitCode, null, errors);
+		return modules.some(({ file }) => file === runtime) && modules.some(({ file }) => file === workspace);
+	}, "loaded module report");
 	for (const file of [entry, runtime, workspace])
 		assert.equal(modules.find((module) => module.file === file)?.hash, contentHash(await readFile(file)));
 	assert(
@@ -109,4 +107,95 @@ test("worker baselines stay separate until each worker exits; deleting or revert
 	modules.delete("worker:new");
 	await writeFile(file, "three");
 	assert.deepEqual(modules.changed(), [], "Stopped workers do not contribute restart requirements");
+});
+
+test("a poll hashes only files whose stat changed: an edit is found, a revert to the original bytes clears it", async (t) => {
+	const directory = await mkdtemp(join(tmpdir(), "p2-dev-stat-cache-"));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const files = await Promise.all(
+		Array.from({ length: 50 }, async (_, index) => {
+			const file = join(directory, `module-${index}.ts`);
+			await writeFile(file, `export const value = ${index};`);
+			return file;
+		}),
+	);
+	const modules = new LoadedModules();
+	modules.set(
+		"server",
+		files.map((file, index) => ({ file, hash: contentHash(`export const value = ${index};`) })),
+	);
+	assert.deepEqual(modules.changed(), []);
+	assert.equal(modules.hashed, 50, "the first poll hashes every file once");
+	// Unchanged files: every later poll costs a stat each, no read and no hash.
+	modules.hashed = 0;
+	for (let poll = 0; poll < 5; poll++) assert.deepEqual(modules.changed(), []);
+	assert.equal(modules.hashed, 0);
+	// An edit (a later modification time) is found, hashing only that file.
+	const edited = files[7]!;
+	await writeFile(edited, "export const value = 700;");
+	utimesSync(edited, new Date(), new Date(Date.now() + 5000));
+	assert.deepEqual(modules.changed(), [edited]);
+	assert.equal(modules.hashed, 1);
+	// Reverted to the original bytes: the stat changed again, the hash matches the baseline again.
+	await writeFile(edited, "export const value = 7;");
+	utimesSync(edited, new Date(), new Date(Date.now() + 10_000));
+	assert.deepEqual(modules.changed(), []);
+	assert.equal(modules.hashed, 2);
+	// Deleted, then back.
+	await rm(edited);
+	assert.deepEqual(modules.changed(), [edited]);
+	await writeFile(edited, "export const value = 7;");
+	assert.deepEqual(modules.changed(), []);
+});
+
+test("a worker report is parsed again only when it changed", async (t) => {
+	const reports = await mkdtemp(join(tmpdir(), "p2-dev-report-cache-"));
+	t.after(() => rm(reports, { recursive: true, force: true }));
+	const file = join(reports, "module.ts");
+	await writeFile(file, "one");
+	const report = join(reports, `${process.pid}-${process.pid}.json`);
+	const write = (content: string) =>
+		writeFile(
+			report,
+			JSON.stringify({ type: "dev-modules", modules: [{ file, hash: contentHash(content) }], pluginFiles: [] }),
+		);
+	await write("one");
+	const modules = new LoadedModules(undefined, undefined, reports);
+	// The report is outside the project roots, so its modules are filtered; its parse is what is counted here.
+	let parsed = 0;
+	const receive = modules.receive.bind(modules);
+	modules.receive = (process, message) => {
+		parsed++;
+		receive(process, message);
+	};
+	modules.changed();
+	modules.changed();
+	assert.equal(parsed, 1);
+	await write("two");
+	utimesSync(report, new Date(), new Date(Date.now() + 5000));
+	modules.changed();
+	assert.equal(parsed, 2);
+});
+
+test("reports of another server run's workers are discarded, even when their pid is alive again", async (t) => {
+	const reports = await mkdtemp(join(tmpdir(), "p2-dev-reports-"));
+	t.after(() => rm(reports, { recursive: true, force: true }));
+	// A loaded app file with a hash it does not have: a report naming it means "restart needed".
+	const stale = JSON.stringify({
+		type: "dev-modules",
+		modules: [
+			{ file: fileURLToPath(new URL("../../src/hosts/dev-modules.ts", import.meta.url)), hash: "0".repeat(64) },
+		],
+		pluginFiles: [],
+	});
+	// This test's pid is alive: an earlier run's worker pid reused by an unrelated process. The layout before server
+	// pids, and another server's report.
+	const earlier = [`${process.pid}.json`, `${process.pid + 1}-${process.pid}.json`];
+	for (const name of earlier) await writeFile(join(reports, name), stale);
+	const modules = new LoadedModules(undefined, undefined, reports);
+	assert.deepEqual(modules.changed(), []);
+	assert.deepEqual(await readdir(reports), []);
+	// This run's worker (named with this server's pid) still counts.
+	await writeFile(join(reports, `${process.pid}-${process.pid}.json`), stale);
+	assert.equal(modules.changed().length, 1);
 });

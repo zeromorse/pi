@@ -34,11 +34,14 @@ import {
 	InheritedLocation,
 	resolveChoice,
 	resolveTools,
+	type Subagent,
+	type SubagentState,
 	Subagents,
 	stillGiven,
 	TEAM_TOOL,
 	type ToolChoice,
 } from "./contract.worker.ts";
+import { listModels } from "./model-list.ts";
 
 const SUBAGENT_EXTENSION = "subagent-tools";
 
@@ -106,7 +109,7 @@ function textOf(message: AssistantMessage | undefined): string {
 /**
  * A subagent's message as an input: the structural entry readers use, and what the model reads: the sender block, then
  * the intent and the text. `replyWith` is the tool call that answers a question (the main agent's `subagent send`, a
- * sibling's `team send`).
+ * sibling's `team send`). A Stop keeps it queued for the next input: the subagent cannot send it again.
  */
 function agentMessageInput(message: AgentMessage, replyWith: string) {
 	const label = {
@@ -121,6 +124,7 @@ function agentMessageInput(message: AgentMessage, replyWith: string) {
 			{ type: "text" as const, text: `[${label}] ${message.text}` },
 		],
 		entry: { kind: AGENT_MESSAGE_ENTRY, data: message as unknown as JsonValue },
+		onAbort: "keep" as const,
 	};
 }
 
@@ -291,9 +295,22 @@ export async function ownLocation(
 ): Promise<Location | undefined> {
 	if (conversationId === ROOT_CONVERSATION_ID) return undefined;
 	const registry = await read.snapshot(Subagents, ROOT_CONVERSATION_ID, context);
-	const own = Object.values(registry?.agents ?? {}).find((agent) => agent.conversationId === conversationId)?.location;
+	const own = registry === undefined ? undefined : agentsByConversation(registry).get(conversationId)?.location;
 	return own ?? (await read.snapshot(InheritedLocation, conversationId, context))?.location;
 }
+
+/** The registry's subagents by conversation, built once per registry snapshot (snapshots are immutable). */
+function agentsByConversation(registry: Readonly<SubagentState>): ReadonlyMap<ConversationId, Subagent> {
+	let index = indexes.get(registry);
+	if (index === undefined) {
+		index = new Map(Object.values(registry.agents).map((agent) => [agent.conversationId, agent]));
+		indexes.set(registry, index);
+	}
+	return index;
+}
+
+/** `agentsByConversation`'s indexes, held as long as their snapshot is. */
+const indexes = new WeakMap<Readonly<SubagentState>, ReadonlyMap<ConversationId, Subagent>>();
 
 /** Where the conversation calling a tool works (the session's, or its own), for a spawned subagent's own location. */
 export type Locate = (conversationId: ConversationId, read: DocumentReader, context: Context) => Promise<Location>;
@@ -308,7 +325,9 @@ export type SubagentLocator = {
 		target: LocationInput,
 		from: Location,
 		context: Context,
-	) => Promise<Location | { error: string }>;
+	) => Promise<
+		{ readonly kind: "directory"; readonly location: Location } | { readonly kind: "invalid"; readonly error: string }
+	>;
 };
 
 /**
@@ -327,7 +346,7 @@ export async function placeTarget(
 	if (sandbox !== undefined && env !== sandbox)
 		return `You work in sandbox ${sandbox}; your subagents can only work inside it.`;
 	const resolved = await locator.directory({ env, path: args.cwd ?? "" }, caller, context);
-	if (!("error" in resolved)) return resolved;
+	if (resolved.kind === "directory") return resolved.location;
 	const where = `${env === caller.env ? "" : `${env ?? "local"}:`}${args.cwd ?? "~"}`;
 	return resolved.error === "not an existing directory"
 		? `cwd ${where} is not an existing directory.`
@@ -336,7 +355,10 @@ export async function placeTarget(
 
 /** What archiving needs: a tool call's API, or the worker's Harness. */
 type ArchiveTarget = {
-	conversation(id: ConversationId, context: Context): Promise<{ abort(context: Context): Promise<void> } | undefined>;
+	conversation(
+		id: ConversationId,
+		context: Context,
+	): Promise<{ abort(context: Context): Promise<unknown> } | undefined>;
 	commit<T>(change: (tx: Tx) => T | Promise<T>, context: Context): Promise<T>;
 };
 
@@ -393,7 +415,8 @@ export function createSubagentExtension(
 			"- archive (name): stop it and hide it from the user's sidebar and from status; restore (name) or send brings it back.",
 			"- answer (name): return its latest completed answer, e.g. when a report did not reach you or you need it again.",
 			"- status (optional name): list subagents and whether they are working; archived ones only by name.",
-			"- models: list models that have credentials configured.",
+			"- models (optional model: a provider or parts of a model id, e.g. 'anthropic' or 'sonnet 4'): list models that have",
+			"  credentials configured, or only those matching model.",
 			"Answers are reported back to you as messages when they arrive; do not wait or poll for them.",
 			'Subagents can also message you while they work: a <sender kind="subagent"> message marked [asks; …] needs your',
 			"answer (send to that subagent); a note needs none.",
@@ -440,8 +463,7 @@ export function createSubagentExtension(
 
 			if (action === "models") {
 				const available = await models.getAvailable(undefined, { signal: AbortSignal.timeout(10_000) });
-				const lines = available.slice(0, 200).map((model) => `${model.provider}/${model.id} (${model.name})`);
-				return reply(lines.length ? lines.join("\n") : "No models with configured credentials.");
+				return reply(listModels(available, args.model));
 			}
 			if (action === "status") {
 				const all = Object.entries(registry.agents);

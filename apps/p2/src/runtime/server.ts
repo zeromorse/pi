@@ -16,6 +16,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import type { CredentialStore, ModelsStore } from "@earendil-works/pi-ai";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import { arr, bool, nul, num, obj, opt, type Static, str, union } from "@earendil-works/pi-schema";
+import type { TelemetryStore } from "@earendil-works/pi-telemetry";
 import { Access } from "./access.ts";
 import {
 	type Ctx,
@@ -23,8 +24,10 @@ import {
 	type Facet,
 	type FacetHost,
 	forbidden,
+	grantBy,
 	type Host,
 	keyedRegistry,
+	notGranted,
 	type Self,
 	serveKeyed,
 } from "./chord.ts";
@@ -52,18 +55,13 @@ export type ServerInfo = Static<typeof ServerInfoSchema>;
  * their sockets.
  */
 export const Server = local("p2.server", {
-	version: 3,
+	version: 2,
 	params: {},
 	members: {
 		info: ServerInfoSchema,
 		/** Ends owners' live links and objects: one device's, or every owner's (remote and local sessions). */
 		revokeOwners: method(obj({ device: opt(str()) })),
 		revokeGuests: method(obj({ id: str() })),
-		/**
-		 * Ends custom views' frame links and their objects (docs/rooms.md): every frame of one opening of a view
-		 * (`viewKey`), or one frame's link.
-		 */
-		revokeFrames: method(obj({ view: opt(str()), link: opt(str()) })),
 	},
 });
 
@@ -181,6 +179,12 @@ export type ServerParts = {
 	 */
 	readonly store?: Store;
 	/**
+	 * The telemetry store's reads (`<data>/telemetry.sqlite`, docs/p2-notes.md "Telemetry"): the owner's traces and metrics,
+	 * which `plugins/telemetry` serves to the owner and to agents of sessions neither shared nor locked. Absent in test
+	 * hosts without one.
+	 */
+	readonly telemetry?: TelemetryStore;
+	/**
 	 * The user plugin root (`<data>/plugins/`, plugins the owner or the agent writes) and its apply: builds the root's
 	 * changed plugins and rolls them out to the server and every worker, with the web and TUI bundles; per plugin what
 	 * happened (`reload_plugins`, docs/agent-plugins.md).
@@ -215,17 +219,25 @@ export type RequestOrigin = {
 	 * them because a session is shared with their email; authenticators map them to what is shared with them now.
 	 */
 	readonly relayUser?: RelayUser;
+	/**
+	 * Someone Radius admitted through one of this server's invites, without a Radius account (relayed requests only).
+	 * Radius refuses them once the server stops renewing their admission; authenticators map them to what they joined.
+	 */
+	readonly relayGuest?: RelayGuest;
 };
 
 /** A person Radius authenticated: their Radius user ID and normalized, verified email. */
 export type RelayUser = { readonly id: string; readonly email: string };
+
+/** A guest Radius admitted: their admission's ID and the invite reference this server gave the invite. */
+export type RelayGuest = { readonly admission: string; readonly invite: string };
 
 /** Who sent an HTTP request (undefined: nobody authenticated, e.g. a guest before joining) and from where. */
 export type RequestAccess = { readonly principal: P2Principal | undefined; readonly origin: RequestOrigin };
 
 /**
  * Trusted transports may authenticate a marked loopback request as remote, before ordinary Host checks. Without a
- * principal, the authenticators decide who the request is (a relayed Radius user: see `RequestOrigin.relayUser`).
+ * principal, the authenticators decide who the request is (a relayed Radius user or guest: see `RequestOrigin`).
  */
 export type RequestResolver = (request: IncomingMessage, ctx: Ctx) => RequestAccess | undefined;
 export const RequestResolvers = keyedRegistry<RequestResolver>("p2.request-resolvers");
@@ -248,14 +260,6 @@ export const Routes = keyedRegistry<RouteHandler>("p2.routes");
  */
 export type PageCookie = (request: IncomingMessage, access: RequestAccess) => string | undefined;
 export const PageCookies = keyedRegistry<PageCookie>("p2.page-cookies");
-
-/**
- * Links admitted by a token alone, by kind: `/chord/<kind>?token=…` (docs/rooms.md). The entry returns the principal
- * the link acts as (taking the token: single use), or undefined to refuse it. The request's cookies are never read:
- * the caller may be a sandboxed frame with an opaque origin (`Origin: null`).
- */
-export type LinkToken = (token: string, ctx: Ctx) => P2Principal | undefined | Promise<P2Principal | undefined>;
-export const LinkTokens = keyedRegistry<LinkToken>("p2.link-tokens");
 
 /** Authorized WebSocket upgrades by exact path. Plugins own their byte channels, not the server host. */
 export type UpgradeHandler = (
@@ -357,7 +361,6 @@ export function serveServerRegistries(facet: FacetHost): void {
 		Routes,
 		PageCookies,
 		Upgrades,
-		LinkTokens,
 		Authenticators,
 		ShareUrls,
 		SessionAccess,
@@ -387,11 +390,6 @@ export function serverCore(host: Host, info: ServerInfo, parts: ServerParts): Fa
 			},
 			revokeGuests: async ({ id }, ctx) => {
 				host.revoke({ guest: id }, ctx);
-				return null;
-			},
-			revokeFrames: async ({ view, link }, ctx) => {
-				if (view !== undefined) host.revoke({ view }, ctx);
-				if (link !== undefined) host.revoke({ link }, ctx);
 				return null;
 			},
 		}));
@@ -437,13 +435,10 @@ export function serverCore(host: Host, info: ServerInfo, parts: ServerParts): Fa
 			if (!isOwner(principal)) throw forbidden("the server's name is the owner's");
 			const source = self.get(ServerName, {});
 			return {
-				variant: "owner",
-				members: {
-					name: self.derive([source.name], ([value]) => value),
-					chosen: self.derive([source.chosen], ([value]) => value),
-					device: self.derive([source.device], ([value]) => value),
-					rename: (args, ctx) => source.rename(args, ctx),
-				},
+				name: self.derive([source.name], ([value]) => value),
+				chosen: self.derive([source.chosen], ([value]) => value),
+				device: self.derive([source.device], ([value]) => value),
+				rename: (args, ctx) => source.rename(args, ctx),
 			};
 		});
 		facet.serve(Hosts, (_params, self) => {
@@ -457,24 +452,26 @@ export function serverCore(host: Host, info: ServerInfo, parts: ServerParts): Fa
 				},
 			};
 		});
-		facet.serve(Access, (_params, principal) => {
-			if (isOwner(principal)) return { variant: "owner", members: {} };
-			if (!isGuest(principal)) throw forbidden("owners and guests only");
-			// One object per grant revision: the grant never changes within it.
-			const { id, name, email, home, sessions } = principal;
-			return {
-				variant: "guest",
-				members: {
-					grant: constant({
-						id,
-						name,
-						session: home,
-						mode: sessions[home] ?? "view",
-						sessions,
-						...(email === undefined ? {} : { email }),
-					}),
-				},
-			};
-		});
+		facet.serve(
+			Access,
+			(_params, principal) => {
+				if (isOwner(principal)) return { grant: notGranted };
+				if (!isGuest(principal)) throw forbidden("owners and guests only");
+				// One object per grant revision: the grant never changes within it.
+				const { id, name, email, home, sessions } = principal;
+				return {
+					grant: () =>
+						constant({
+							id,
+							name,
+							session: home,
+							mode: sessions[home] ?? "view",
+							sessions,
+							...(email === undefined ? {} : { email }),
+						}),
+				};
+			},
+			{ admit: grantBy((principal) => (isGuest(principal) ? ["guest"] : [])) },
+		);
 	});
 }

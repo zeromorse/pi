@@ -1,22 +1,20 @@
 // Browser: the command menu's app commands at 1280×800 (macOS keys): Show sidebar and Hide sidebar, Close side panel,
 // Change theme…, Open settings… with its page and the root's settings search, and the views' commands (Show view…,
-// Hide view…, Add changes view, Add Markdown view…, Open saved view…, Annotate, Stop annotating), for the owner and a
+// Hide view…, Add changes view, Add Markdown view…, Annotate, Stop annotating), for the owner and a
 // guest. Fake provider; disposable data, every test makes its own sessions.
 
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import type { ToolResultMessage } from "@earendil-works/pi-ai";
-import type { ConversationView } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@p2/app/v1";
-import { Chat } from "../../plugins/chat/contract.ts";
-import { Sessions } from "../../plugins/sessions/contract.ts";
+import { CHAT_PARTICIPANT, Chat } from "../../plugins/chat/contract.ts";
+import { SESSIONS_OWNER, Sessions, type SessionsOwner } from "../../plugins/sessions/contract.ts";
 import { Sharing } from "../../plugins/sharing/contract.ts";
-import { SavedViews, Views } from "../../plugins/views/contract.ts";
-import type { Host, RefIn } from "../../src/runtime/chord.ts";
-import { Browser, browserTests } from "./browser.ts";
-import { type Fixture, holdIn, startFixture, until } from "./helpers.ts";
+import { VIEWS_EDITING, Views } from "../../plugins/views/contract.ts";
+import type { Host } from "../../src/runtime/chord.ts";
+import { Browser, browserTests, COMPOSER } from "./browser.ts";
+import { type Fixture, holdWith, startFixture, until } from "./helpers.ts";
 
 const OPEN = `Boolean(document.querySelector('.command-menu'))`;
 const CLOSED = `!document.querySelector('.command-menu')`;
@@ -37,18 +35,11 @@ const KEYS: Record<string, { code: string; keyCode: number }> = {
 	Escape: { code: "Escape", keyCode: 27 },
 };
 
-const viewResults = (view: ConversationView | null | undefined): ToolResultMessage[] =>
-	(view?.entries ?? []).flatMap((entry) =>
-		(entry.model ?? []).filter(
-			(message): message is ToolResultMessage => message.role === "toolResult" && message.toolName === "view",
-		),
-	);
-
 describe("command menu: app and views commands", { skip: !browserTests }, () => {
 	let fixture: Fixture;
 	let browser: Browser;
 	let owner: Host;
-	let sessions: RefIn<typeof Sessions, "owner">;
+	let sessions: SessionsOwner;
 	let userAgent: string;
 	let base: string;
 
@@ -56,7 +47,7 @@ describe("command menu: app and views commands", { skip: !browserTests }, () => 
 		fixture = await startFixture({ web: true });
 		writeFileSync(join(fixture.workspace, "notes.md"), "# Notes\n\nA line.\n");
 		owner = fixture.browser();
-		sessions = await holdIn(owner, Sessions, {}, "owner");
+		sessions = await holdWith(owner, Sessions, {}, ...SESSIONS_OWNER);
 		browser = await Browser.start();
 		await browser.signIn(fixture.owner);
 		userAgent = ((await browser.call("Browser.getVersion")) as { userAgent: string }).userAgent;
@@ -79,7 +70,7 @@ describe("command menu: app and views commands", { skip: !browserTests }, () => 
 			`(() => { for (const key of [${JSON.stringify(RECENTS)}, 'pi-theme', 'pi-sidebar-collapsed']) localStorage.removeItem(key); })()`,
 		);
 		await browser.open(`${base}/s/${id}`);
-		await browser.wait(`document.querySelector('.composer textarea') && !document.querySelector('.offline')`);
+		await browser.wait(`document.querySelector('${COMPOSER}') && !document.querySelector('.offline')`);
 		await browser.wait(`document.querySelector('.topbar h1')?.textContent===${JSON.stringify(title)}`);
 	};
 
@@ -138,7 +129,7 @@ describe("command menu: app and views commands", { skip: !browserTests }, () => 
 			await openMenu();
 			assert.ok(!(await browser.evaluate<string[]>(TITLES)).includes("Close side panel"));
 			await closeMenu();
-			const chat = await holdIn(owner, Chat, { session: id, conversation: 1 }, "participant");
+			const chat = await holdWith(owner, Chat, { session: id, conversation: 1 }, ...CHAT_PARTICIPANT);
 			await chat.send({ text: "tool", requestId: "menu-tool" }, BACKGROUND_CONTEXT);
 			chat.release();
 			await browser.click("[data-testid=activity]");
@@ -229,7 +220,7 @@ describe("command menu: app and views commands", { skip: !browserTests }, () => 
 	describe("views", () => {
 		it("hides a view on this device and shows it again", async () => {
 			const id = await create("Views layout");
-			const views = await holdIn(owner, Views, { session: id }, "editor");
+			const views = await holdWith(owner, Views, { session: id }, ...VIEWS_EDITING);
 			await views.open({ kind: "changes" }, BACKGROUND_CONTEXT);
 			await openSession(id, "Views layout");
 			const tab = `[...document.querySelectorAll('.views-tab')].some((e) => e.textContent === 'Changes')`;
@@ -259,7 +250,7 @@ describe("command menu: app and views commands", { skip: !browserTests }, () => 
 
 		it("adds a changes view and a Markdown view", async () => {
 			const id = await create("Views add");
-			const views = await holdIn(owner, Views, { session: id }, "editor");
+			const views = await holdWith(owner, Views, { session: id }, ...VIEWS_EDITING);
 			await openSession(id, "Views add");
 			await openMenu();
 			// Without views: nothing to show or hide.
@@ -276,36 +267,8 @@ describe("command menu: app and views commands", { skip: !browserTests }, () => 
 				`document.querySelector('.command-menu .empty-note')?.textContent==="Type the file's path in the workspace"`,
 			);
 			await run("./notes.md", "Open “notes.md”");
-			await until(views.views, (list) => list.some((view) => view.kind === "markdown" && view.path === "notes.md"));
+			await until(views.views, (list) => list.some((view) => view.kind === "markdown" && view.item === "notes.md"));
 			await browser.wait(`${CLOSED} && ${front("notes.md")}`);
-			views.release();
-		});
-
-		it("opens a view saved in the owner's library", async () => {
-			const id = await create("Views saved");
-			const views = await holdIn(owner, Views, { session: id }, "editor");
-			const { id: view } = await views.open({ kind: "changes", title: "Saved changes" }, BACKGROUND_CONTEXT);
-			const chat = await holdIn(owner, Chat, { session: id, conversation: 1 }, "participant");
-			await chat.send(
-				{
-					text: `view ${JSON.stringify({ action: "save", id: view, name: "menu-saved" })}`,
-					requestId: "menu-save",
-				},
-				BACKGROUND_CONTEXT,
-			);
-			await until(chat.view, (value) => viewResults(value).length === 1);
-			chat.release();
-			const library = await holdIn(owner, SavedViews, {}, "owner");
-			await until(library.saved, (saved) => saved.some((each) => each.name === "menu-saved"));
-			await views.close({ id: view }, BACKGROUND_CONTEXT);
-			await openSession(id, "Views saved");
-			await openMenu();
-			await run("saved view", "Open saved view…");
-			await browser.wait(`${TITLES}.includes('Saved changes')`);
-			await run("saved changes", "Saved changes");
-			await until(views.views, (list) => list.some((each) => each.title === "Saved changes"));
-			await browser.wait(`${CLOSED} && ${front("Saved changes")}`);
-			await library.remove({ name: "menu-saved" }, BACKGROUND_CONTEXT);
 			views.release();
 		});
 
@@ -326,7 +289,7 @@ describe("command menu: app and views commands", { skip: !browserTests }, () => 
 			const open = await create("Open with views");
 			const other = await create("Other row");
 			await openSession(open, "Open with views");
-			const row = `.sidebar-section[data-key=recent] .nav-row:has(> a.session-main[href="/s/${other}"])`;
+			const row = `.sidebar-section[data-key=other] .nav-row:has(> a.session-main[href="/s/${other}"])`;
 			await browser.wait(`document.querySelector(${JSON.stringify(row)})`);
 			const point = await browser.evaluate<{ x: number; y: number }>(
 				`(() => { const r = document.querySelector(${JSON.stringify(row)}).getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
@@ -339,7 +302,7 @@ describe("command menu: app and views commands", { skip: !browserTests }, () => 
 			);
 			await browser.wait(`${TITLES}.includes('Rename session…')`);
 			const titles = await browser.evaluate<string[]>(TITLES);
-			for (const title of ["Annotate", "Add changes view", "Add Markdown view…", "Open saved view…"])
+			for (const title of ["Annotate", "Add changes view", "Add Markdown view…"])
 				assert.ok(!titles.includes(title), `${title}: ${titles}`);
 			await closeMenu();
 			await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 300 });
@@ -348,7 +311,7 @@ describe("command menu: app and views commands", { skip: !browserTests }, () => 
 
 	it("shows a guest the theme and the views it may see, not the owner's settings or edits", async () => {
 		const id = await create("Guest views");
-		const views = await holdIn(owner, Views, { session: id }, "editor");
+		const views = await holdWith(owner, Views, { session: id }, ...VIEWS_EDITING);
 		await views.open({ kind: "changes" }, BACKGROUND_CONTEXT);
 		const sharing = owner.hold(Sharing, { session: id }, BACKGROUND_CONTEXT);
 		await sharing.link({ mode: "view" }, BACKGROUND_CONTEXT);
@@ -376,7 +339,7 @@ describe("command menu: app and views commands", { skip: !browserTests }, () => 
 			await guest.wait(OPEN);
 			await guest.wait(`${TITLES}.includes('Change theme…') && ${TITLES}.includes('Show view…')`);
 			const titles = await guest.evaluate<string[]>(TITLES);
-			for (const title of ["Open settings…", "Add changes view", "Add Markdown view…", "Open saved view…"])
+			for (const title of ["Open settings…", "Add changes view", "Add Markdown view…"])
 				assert.ok(!titles.includes(title), `guest sees ${title}: ${titles}`);
 			// The settings search is the owner's too.
 			await guest.call("Input.insertText", { text: "providers" });

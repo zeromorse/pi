@@ -207,15 +207,22 @@ async function connection(env: string | null): Promise<{ connection: Connection;
 	let entry = connections.get(env);
 	if (!entry || entry.revision !== revision) {
 		const started = (async () => {
-			// A sandbox runs its host's daemon in its VM (both Linux on the host's architecture).
-			const target =
-				config.type === "ssh" ? sshOptions(directory, env, config) : await sandboxHost(directory, env, config.host);
-			const remote = await detectPlatform(target);
-			const binary = await terminalDaemon(remote.platform, remote.arch, false);
+			const onLog = (text: string) => log(`pi-env ${env}: ${text}`);
+			let binary: string | undefined;
+			// A machine through Radius runs its own agent; over SSH, a daemon with terminals is deployed. A sandbox runs its
+			// host's daemon in its VM (both Linux on the host's architecture).
+			if (config.type !== "radius") {
+				const target =
+					config.type === "ssh"
+						? sshOptions(directory, env, config)
+						: await sandboxHost(directory, env, config.host);
+				const remote = await detectPlatform(target);
+				binary = await terminalDaemon(remote.platform, remote.arch, false);
+			}
 			const daemon = envConnection(directory, env, config, {
 				launcher: sandboxLauncher,
-				binary,
-				onLog: (text) => log(`pi-env ${env}: ${text}`),
+				...(binary === undefined ? {} : { binary }),
+				onLog,
 			}).connection;
 			try {
 				await requireTerminalSupport(daemon);
@@ -234,9 +241,9 @@ async function connection(env: string | null): Promise<{ connection: Connection;
 	return {
 		connection: await entry.connection,
 		shellEnv:
-			config.type === "ssh"
-				? { ...(config.shellEnv ?? {}), ...(config.shellPath ? { SHELL: config.shellPath } : {}) }
-				: {},
+			config.type === "gondolin"
+				? {}
+				: { ...(config.shellEnv ?? {}), ...(config.shellPath ? { SHELL: config.shellPath } : {}) },
 	};
 }
 
@@ -462,18 +469,20 @@ function handle(client: Client, message: unknown): void {
 				close(hosted);
 				return;
 			}
-			// A job in front of the shell (an editor, a build): the viewer asks before killing it. Background jobs do not
-			// count. When the daemon cannot tell (it predates `ptyForeground`, or the terminal just ended), close.
+			// A job in front of the shell (an editor, a build), or a machine that can't tell (Windows): the viewer asks
+			// before killing it. Background jobs do not count. When the daemon fails to answer (it predates
+			// `ptyForeground`, or the terminal just ended), close.
 			void hosted.pty
 				.foreground()
 				.catch(() => undefined)
-				.then((job) => {
+				.then((front) => {
 					if (terminals.get(hosted.info.id) !== hosted) return;
-					if (job && !hosted.info.exited)
+					if (front !== undefined && front.kind !== "program" && !hosted.info.exited)
 						send(client, {
 							type: "busy",
 							terminalId: hosted.info.id,
-							...(job.name ? { program: job.name } : {}),
+							// Without a program, the machine can't tell (Windows); a job without a name is named by its pid.
+							...(front.kind === "job" ? { program: front.name ?? `process ${front.pid}` } : {}),
 						});
 					else close(hosted);
 				});
@@ -499,7 +508,10 @@ function call(client: Client, id: number, request: HostCall): void {
 	const cancelled = Promise.withResolvers<never>();
 	cancelled.promise.catch(() => {});
 	client.calls.set(id, () => cancelled.reject(new Error("cancelled")));
-	const result = "key" in request ? once(request) : perform(request, cancelled.promise);
+	const result =
+		request.op === "open" || request.op === "send" || request.op === "close"
+			? once(request)
+			: perform(request, cancelled.promise);
 	Promise.race([result, cancelled.promise])
 		.then(
 			(value) => send(client, { type: "reply", id, result: value }),
@@ -593,7 +605,10 @@ function target(sessionId: string, name: string): Hosted {
 	return found;
 }
 
-/** A terminal the agent opens; its program has started when this returns, or it is gone with the error. */
+/**
+ * A terminal the agent opens; its program has started and its command is typed when this returns, or it is gone with
+ * the error.
+ */
 async function openForAgent(request: Extract<HostCall, { op: "open" }>): Promise<TerminalInfo> {
 	const running = sessionTerminals(request.sessionId).filter((hosted) => hosted.info.agent && !hosted.info.exited);
 	if (running.length >= MAX_AGENT_TERMINALS)
@@ -612,15 +627,48 @@ async function openForAgent(request: Extract<HostCall, { op: "open" }>): Promise
 		},
 		DEFAULT_THEME,
 	);
-	// The shell reads it once it is ready, as typed ahead.
-	if (request.command) input(hosted, new TextEncoder().encode(`${request.command}\r`));
 	await started;
 	const failed = hosted.info.exited?.error;
 	if (failed) {
 		close(hosted);
 		throw new Error(failed);
 	}
+	if (request.command) {
+		// Typed ahead, a shell without a line editor (dash) prints its prompt after the echoed command, so the command's
+		// output would start on the prompt's line (`$ hi-there`): type it once the prompt is out.
+		await shellReady(hosted);
+		if (terminals.get(hosted.info.id) === hosted && !hosted.info.exited)
+			input(hosted, new TextEncoder().encode(`${request.command}\r`));
+	}
 	return hosted.info;
+}
+
+/** How long a shell may take to print its first prompt before the agent's command is typed anyway. */
+const SHELL_READY_MS = 5000;
+/** The pause in output after the shell started printing that says its prompt is out. */
+const SHELL_SETTLE_MS = 150;
+
+/** Resolves once the shell printed its first output and paused, exited or closed, or after `SHELL_READY_MS`. */
+function shellReady(hosted: Hosted): Promise<void> {
+	return new Promise((resolve) => {
+		let settle: ReturnType<typeof setTimeout> | undefined;
+		const finish = () => {
+			clearTimeout(timeout);
+			clearTimeout(settle);
+			hosted.waiters.delete(waiter);
+			resolve();
+		};
+		const waiter = () => {
+			if (terminals.get(hosted.info.id) !== hosted || hosted.info.exited) finish();
+			else if (hosted.ring.end > 0) {
+				clearTimeout(settle);
+				settle = setTimeout(finish, SHELL_SETTLE_MS);
+			}
+		};
+		const timeout = setTimeout(finish, SHELL_READY_MS);
+		hosted.waiters.add(waiter);
+		waiter();
+	});
 }
 
 /** Output since `from` (default: the read cursor) as plain text, after the wait; moves the read cursor past it. */
@@ -652,8 +700,8 @@ async function read(request: Extract<HostCall, { op: "read" }>, cancelled: Promi
 /** The name of the job in front of the terminal's shell, while one runs. */
 async function foreground(hosted: Hosted): Promise<string | undefined> {
 	if (terminals.get(hosted.info.id) !== hosted || !hosted.pty || hosted.info.exited) return undefined;
-	const job = await hosted.pty.foreground().catch(() => undefined);
-	return job ? (job.name ?? `process ${job.pid}`) : undefined;
+	const front = await hosted.pty.foreground().catch(() => undefined);
+	return front?.kind === "job" ? (front.name ?? `process ${front.pid}`) : undefined;
 }
 
 /**

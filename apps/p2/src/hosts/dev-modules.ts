@@ -1,6 +1,15 @@
 // Dev restart baselines belong to live processes, not to source directories or filesystem events.
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	type Stats,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { type ModuleSource, registerHooks } from "node:module";
 import { join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +30,8 @@ export const loadedModuleHashes: ReadonlyMap<string, string> = loaded;
 const pluginFiles = new Set<string>();
 export const loadedPluginFiles: ReadonlySet<string> = pluginFiles;
 let publication: ReturnType<typeof setImmediate> | undefined;
+/** Whether this worker wrote its report file (removed when it exits). */
+let reporting = false;
 
 /** This process's report: the modules it loaded with their hashes, and the plugin files its facet loader loaded. */
 const report = () => ({
@@ -31,16 +42,22 @@ const report = () => ({
 
 /**
  * Publishes the report: a dev server to its supervisor over IPC; a session worker (whose IPC channel is Chord's link)
- * as `<P2_DEV_MODULE_DIR>/<pid>.json`, which the dev server reads (`LoadedModules`).
+ * as `<P2_DEV_MODULE_DIR>/<server pid>-<pid>.json` (the server forked it: `ppid`), which the dev server reads
+ * (`LoadedModules`), and removes when it exits.
  */
 function publish(): void {
 	const directory = process.env.P2_DEV_MODULE_DIR;
 	if (publication) return;
 	if (directory) {
+		const file = join(directory, `${process.ppid}-${process.pid}.json`);
+		if (!reporting) {
+			reporting = true;
+			process.once("exit", () => rmSync(file, { force: true }));
+		}
 		publication = setImmediate(() => {
 			publication = undefined;
 			mkdirSync(directory, { recursive: true, mode: 0o700 });
-			writeFileSync(join(directory, `${process.pid}.json`), JSON.stringify(report()), { mode: 0o600 });
+			writeFileSync(file, JSON.stringify(report()), { mode: 0o600 });
 		});
 		return;
 	}
@@ -103,6 +120,16 @@ export class LoadedModules {
 	readonly #pluginFiles = new Map<string, ReadonlySet<string>>();
 	/** Where session workers write their reports (`P2_DEV_MODULE_DIR`), read at each use. */
 	readonly #reports: string | undefined;
+	/**
+	 * Each loaded file's hash with the stat it was taken at (size, modification time, inode): a file whose stat did not
+	 * change is not read again. An edit changes the stat, so it is hashed again, and a revert to the original bytes then
+	 * matches the baseline again.
+	 */
+	readonly #hashes = new Map<string, { readonly stat: string; readonly hash: string }>();
+	/** Each worker report's stat when it was last read: an unchanged report is not parsed again. */
+	readonly #reportStats = new Map<string, string>();
+	/** How many files were read and hashed (tests: an unchanged file costs a stat, never a hash). */
+	hashed = 0;
 
 	constructor(server?: ReadonlyMap<string, string>, serverPluginFiles?: ReadonlySet<string>, reports?: string) {
 		if (server) this.#processes.set("server", server);
@@ -110,7 +137,11 @@ export class LoadedModules {
 		this.#reports = reports;
 	}
 
-	/** Reads the workers' reports: a live worker's baseline is set; an exited one's report and baseline go. */
+	/**
+	 * Reads the workers' reports: a live worker's baseline is set; an exited one's report and baseline go, and so do
+	 * reports of another server run's workers (named with another server pid, or in the layout before it): a pid of an
+	 * ended run may be alive again as an unrelated process, whose "report" would keep a restart notice up.
+	 */
 	#readReports(): void {
 		const directory = this.#reports;
 		if (directory === undefined) return;
@@ -122,8 +153,12 @@ export class LoadedModules {
 		}
 		const live = new Set<string>();
 		for (const name of names) {
-			const pid = Number(name.replace(/\.json$/, ""));
-			if (!Number.isInteger(pid)) continue;
+			const own = /^(\d+)-(\d+)\.json$/.exec(name);
+			const pid = Number(own?.[2]);
+			if (Number(own?.[1]) !== process.pid) {
+				rmSync(join(directory, name), { force: true });
+				continue;
+			}
 			const key = `worker:${pid}`;
 			try {
 				process.kill(pid, 0);
@@ -132,13 +167,24 @@ export class LoadedModules {
 				continue;
 			}
 			live.add(key);
+			const path = join(directory, name);
+			let stat: string;
 			try {
-				this.receive(key, JSON.parse(readFileSync(join(directory, name), "utf8")));
+				stat = statKey(statSync(path));
+			} catch {
+				continue;
+			}
+			if (this.#reportStats.get(path) === stat && this.#processes.has(key)) continue;
+			try {
+				this.receive(key, JSON.parse(readFileSync(path, "utf8")));
+				this.#reportStats.set(path, stat);
 			} catch {
 				// A report being written: the next read gets it.
 			}
 		}
 		for (const key of this.#processes.keys()) if (key.startsWith("worker:") && !live.has(key)) this.delete(key);
+		for (const path of this.#reportStats.keys())
+			if (!names.includes(path.slice(directory.length + 1))) this.#reportStats.delete(path);
 	}
 
 	set(process: string, modules: readonly DevModule[]): void {
@@ -179,16 +225,35 @@ export class LoadedModules {
 		const changed = new Set<string>();
 		for (const modules of this.#processes.values()) {
 			for (const [file, hash] of modules) {
-				if (!current.has(file)) {
-					try {
-						current.set(file, contentHash(readFileSync(file)));
-					} catch {
-						current.set(file, undefined);
-					}
-				}
+				if (!current.has(file)) current.set(file, this.#hash(file));
 				if (current.get(file) !== hash) changed.add(file);
 			}
 		}
 		return [...changed].sort();
 	}
+
+	/** The file's content hash now, read again only when its stat changed; undefined when it cannot be read. */
+	#hash(file: string): string | undefined {
+		let stat: string;
+		try {
+			stat = statKey(statSync(file));
+		} catch {
+			this.#hashes.delete(file);
+			return undefined;
+		}
+		const known = this.#hashes.get(file);
+		if (known?.stat === stat) return known.hash;
+		try {
+			const hash = contentHash(readFileSync(file));
+			this.hashed++;
+			this.#hashes.set(file, { stat, hash });
+			return hash;
+		} catch {
+			this.#hashes.delete(file);
+			return undefined;
+		}
+	}
 }
+
+/** What tells a file's versions apart without reading it: size, modification time (ns precision), inode. */
+const statKey = (stat: Stats): string => `${stat.size}:${stat.mtimeMs}:${stat.ino}`;

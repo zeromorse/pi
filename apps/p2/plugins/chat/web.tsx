@@ -6,17 +6,19 @@ import {
 	BACKGROUND_CONTEXT,
 	defineFacet,
 	expandComposerText,
+	fileReferences,
 	grantMode,
-	type Held,
 	isChordError,
-	keptIn,
-	liveIn,
+	liveWith,
+	plainReferences,
+	type Ref,
+	renameReferences,
 	serveKeyed,
 	UI_LINGER,
 	whenLive,
 } from "@p2/app/v1";
 import {
-	AttachIcon,
+	ALT_KEY,
 	BranchFrom,
 	buildTranscript,
 	ChevronIcon,
@@ -31,6 +33,7 @@ import {
 	conversationRoute,
 	type Detail,
 	DownIcon,
+	type DraftInput,
 	ErrorToast,
 	errorText,
 	type FileCompletion,
@@ -40,25 +43,31 @@ import {
 	forgetSession,
 	type Gap,
 	type Kept,
+	KeyboardKey,
+	KeyboardShortcut,
 	keep,
 	keepSessions,
 	keptSizes,
 	knownMain,
+	ListIcon,
 	LockIcon,
 	lightTap,
 	loadKept,
 	locationLabel,
+	Menu,
 	MenuIcon,
 	Messages,
 	type ModelChoice,
-	ModelPicker,
+	MoreIcon,
 	modelName,
+	moreVerb,
 	NEW_SESSION,
 	navigate,
 	OneShotAgents,
 	OpenConversation,
 	OpenTerminal,
 	OpenWorkspaceFile,
+	openCommandPage,
 	openLayer,
 	openSidebar,
 	type PickedFile,
@@ -66,21 +75,25 @@ import {
 	PlusIcon,
 	ReplyTo,
 	RevealEntry,
+	referencedFiles,
 	revealEntry,
 	revealRequest,
 	rowEstimates,
 	SendIcon,
 	SessionId,
 	SessionStats,
+	Sheet,
 	Slot,
 	SlotList,
 	Slots,
+	StarIcon,
 	StopIcon,
 	seedSizes,
 	ToolActivities,
 	ToolActivityContext,
 	type Transcript,
 	takeReveal,
+	thinkingLevels,
 	transcriptOf,
 	transcriptRows,
 	useChatScroll,
@@ -89,21 +102,27 @@ import {
 	useConnected,
 	useFileCompletion,
 	useHost,
+	useLongPress,
 	useNavigation,
 	useNewSessionState,
 	useObject,
+	useOffline,
 	useOptimisticCall,
 	useOwner,
+	usePointerKind,
 	useReadable,
 	useRegistry,
 	useRoute,
+	useSelected,
 	useShareEnded,
 	useSheet,
 	useStatus,
 	WorkingDirectory,
 } from "@p2/app/v1/web";
 import {
+	type ComponentProps,
 	createContext,
+	Fragment,
 	type ReactNode,
 	useCallback,
 	useContext,
@@ -118,18 +137,19 @@ import { createPortal } from "react-dom";
 import { Drafts } from "../drafts/contract.ts";
 import { Envs } from "../envs/contract.ts";
 import { DirectoryPicker, directoryPickerLayer } from "../envs/contract.web.tsx";
-import { GlyphIcon } from "../glyphs/GlyphIcon.tsx";
 import { Models } from "../models/contract.ts";
 import type { ResourceSnapshot } from "../models/resources.ts";
-import { Projects } from "../projects/contract.ts";
-import { placeSeed } from "../projects/glyph-seed.ts";
-import { type Session, Sessions } from "../sessions/contract.ts";
+import { SESSIONS_OWNER, type Session, Sessions } from "../sessions/contract.ts";
+import { PiDots } from "../sessions/contract.web.tsx";
 import { SessionMetrics, SessionStatus, WorkerControl } from "../status/contract.ts";
 import { type Child, conversationLocation, SubagentControl, Subagents } from "../subagents/contract.ts";
+import { openMain } from "../subagents/contract.web.ts";
 import { SessionTree } from "../tree/contract.ts";
-import { MODEL_COMMANDS, MODEL_PAGES } from "./commands.tsx";
-import { Chat, ChatCosts, conversationTargetId, TranscriptEntries } from "./contract.ts";
-import { newSessionChoice, thinkingLevelOf } from "./model-choice.ts";
+import { configure, MODEL_COMMANDS, MODEL_PAGES } from "./commands.tsx";
+import { CHAT_PARTICIPANT, Chat, ChatCosts, conversationTargetId, TranscriptEntries } from "./contract.ts";
+import { DraftEditor } from "./draft-editor.tsx";
+import { isDefaultChoice, newSessionChoice, thinkingLevelOf } from "./model-choice.ts";
+import { useModelScreen } from "./model-screens.ts";
 import { type Outgoing, outboxOf } from "./outbox.ts";
 import { sessionStart } from "./session-start.ts";
 
@@ -158,28 +178,24 @@ async function upload(session: string, file: File): Promise<string> {
  */
 function refused(error: unknown): boolean {
 	if (error instanceof UploadError) return error.status >= 400 && error.status < 500;
-	return (
-		isChordError(error) &&
-		["forbidden", "invalid", "not_in_variant", "contract_mismatch", "upgrade_required"].includes(error.code)
-	);
+	return isChordError(error) && ["forbidden", "invalid", "contract_mismatch", "upgrade_required"].includes(error.code);
 }
 
 /** The owner on an outgoing message before the transcript has shown one of theirs (the default owner name). */
 const OWNER_AUTHOR = { kind: "owner", id: "owner", name: "Owner" } as const;
 
+/** A session without subagents: one value, so a chat reading its session's subagents sees no change. */
+const NO_AGENTS: readonly Child[] = [];
+
 /** A message sent from here as the transcript will show it, until the server shows it (outbox.ts). */
-function outgoingItem(
-	id: string,
-	text: string,
-	files: readonly PickedFile[],
-	author: Outgoing["item"]["author"],
-): Outgoing["item"] {
+function outgoingItem(id: string, text: string, author: Outgoing["item"]["author"]): Outgoing["item"] {
 	return {
 		type: "user",
 		key: `outgoing-${id}`,
 		text,
 		images: [],
-		files: files.map((file) => file.file.name),
+		// Its files show where their references are.
+		files: [],
 		...(author ? { author } : {}),
 	};
 }
@@ -188,7 +204,6 @@ function outgoingItem(
 const outgoingTranscript = (messages: readonly Outgoing[]): Transcript => ({
 	items: messages.map((message) => message.item),
 	earlier: false,
-	artifacts: [],
 	busy: false,
 	working: false,
 	compactions: [],
@@ -196,11 +211,10 @@ const outgoingTranscript = (messages: readonly Outgoing[]): Transcript => ({
 	agent: {},
 });
 
-/** Picked files: shown above the textarea, removable; the attach button and pasted images add more. */
+/** Picked files: pills in the draft where their references are; the attach button and pasted images add more. */
 type Attaching = {
 	readonly files: readonly PickedFile[];
 	readonly add: (files: File[]) => void;
-	readonly remove: (file: PickedFile) => void;
 };
 
 /**
@@ -222,10 +236,9 @@ function pastedImages(data: DataTransfer): File[] {
 }
 
 /** The composer's attachments from its state. */
-const attachingOf = ({ files, setFiles, addFiles }: ReturnType<typeof useComposerState>): Attaching => ({
+const attachingOf = ({ files, addFiles }: ReturnType<typeof useComposerState>): Attaching => ({
 	files,
 	add: addFiles,
-	remove: (file) => setFiles((current) => current.filter((entry) => entry !== file)),
 });
 
 /**
@@ -233,16 +246,14 @@ const attachingOf = ({ files, setFiles, addFiles }: ReturnType<typeof useCompose
  * holding them in it would hold them anew, and receive their whole state again, at every switch.
  */
 type PageObjects = {
-	readonly sessions: Held<typeof Sessions> | undefined;
-	readonly access: Held<typeof Access> | undefined;
-	readonly subagents: Held<typeof Subagents> | undefined;
-	readonly status: Held<typeof SessionStatus> | undefined;
+	readonly sessions: Ref<typeof Sessions> | undefined;
+	readonly access: Ref<typeof Access> | undefined;
+	readonly subagents: Ref<typeof Subagents> | undefined;
+	readonly status: Ref<typeof SessionStatus> | undefined;
 	/** The owner's only. */
-	readonly models: Held<typeof Models> | undefined;
+	readonly models: Ref<typeof Models> | undefined;
 	/** The owner's only. */
-	readonly envs: Held<typeof Envs> | undefined;
-	/** The owner's only: projects.json and the sessions' projects, for the top bar's project glyph. */
-	readonly projects: Held<typeof Projects> | undefined;
+	readonly envs: Ref<typeof Envs> | undefined;
 };
 
 const PageObjectsContext = createContext<PageObjects | undefined>(undefined);
@@ -306,80 +317,132 @@ function useDetail(resources: ResourceSnapshot | undefined): Detail | undefined 
 	}
 }
 
-/** The model and thinking chip that opens the model sheet. */
-function ModelControl({ resources, choice }: { resources: ResourceSnapshot | undefined; choice?: ModelChoice }) {
+/**
+ * The footer's model links: the model and the thinking level open the command menu's pages for `target` (what the
+ * screen shows), and while the two are not the default for new sessions a star saves them as the default. Without a
+ * target (a read-only screen) or before the catalog arrived the links are disabled.
+ */
+function ModelControls({
+	resources,
+	choice,
+	target,
+	onDefault,
+}: {
+	resources: ResourceSnapshot | undefined;
+	choice: ModelChoice | undefined;
+	target: CommandTarget | undefined;
+	onDefault: (choice: ModelChoice) => void;
+}) {
 	const name = choice ? modelName(resources, choice.model) : "Choose model";
-	const level = choice && choice.thinkingLevel !== "off" ? choice.thinkingLevel : undefined;
+	// A model without adjustable thinking has no thinking link.
+	const level = choice && thinkingLevels(resources, choice.model).length > 1 ? choice.thinkingLevel : undefined;
+	const disabled = !resources || !target;
+	const described = `${name}${level ? ` · ${level}` : ""}`;
 	return (
-		<button
-			type="button"
-			className="model-control footer-action"
-			aria-label="Model and thinking"
-			title={`${name}${level ? ` · ${level}` : ""}`}
-			onClick={() => openLayer({ kind: "sheet", name: "model" })}
-			disabled={!resources}
-		>
-			<span>
+		<span className="model-controls">
+			<button
+				type="button"
+				className="model-control footer-action"
+				aria-label="Model"
+				title={name}
+				onClick={() => openCommandPage("models", target)}
+				disabled={disabled}
+			>
 				{name}
-				{level && ` · ${level}`}
-			</span>
-		</button>
+			</button>
+			{level && (
+				<>
+					<span className="model-separator" aria-hidden="true">
+						·
+					</span>
+					<button
+						type="button"
+						className="thinking-control footer-action"
+						aria-label="Thinking level"
+						title={`Thinking: ${level}`}
+						onClick={() => openCommandPage("thinking", target)}
+						disabled={disabled}
+					>
+						{level}
+					</button>
+				</>
+			)}
+			{!disabled && choice && !isDefaultChoice(resources, choice) && (
+				<button
+					type="button"
+					className="default-control"
+					aria-label="Make default for new sessions"
+					title={`Make ${described} the default for new sessions`}
+					onClick={() => onDefault(choice)}
+				>
+					<StarIcon size={13} />
+				</button>
+			)}
+		</span>
 	);
 }
 
-/** Textarea with send, stop, steer and attachments; Enter sends with a fine pointer, Escape stops. */
+/** One way to send the composer's message: its menu label and what it does. */
+type SendChoice = { readonly label: string; readonly run: () => void };
+
+/**
+ * The draft's editor (text with file pills) with send, stop and attachments. Enter (with a fine pointer) and a tap on Send do `send`; Alt+Enter does
+ * `alternate` (while a run is busy: a follow-up instead of steering; idle: the message in a new branch). Where there is
+ * an alternate, Send also opens a menu of both: a long press (touch), a right-click, the Menu key or Shift+F10,
+ * or ArrowUp while it has focus (Elanor's menu). Escape stops a busy run.
+ */
 function Composer({
 	busy,
-	steer,
-	setSteer,
 	disabled,
-	onSend,
+	send,
+	alternate,
 	onStop,
 	attaching,
 	replying,
 	completion,
-	textareaRef,
+	inputRef,
 	children,
 }: {
 	busy: boolean;
-	steer: boolean;
-	setSteer: (steer: boolean) => void;
 	disabled: boolean;
-	onSend: () => void;
+	send: SendChoice;
+	/** The other way to send, if there is one here. */
+	alternate?: SendChoice;
 	onStop?: () => void;
 	attaching?: Attaching;
 	/** The message being answered, shown above the text with a way to drop the reply. */
 	replying?: { name: string; onCancel: () => void };
 	/** `@` and Tab file completion (p2 addition, src/web/file-completion.tsx); only where a session exists. */
 	completion?: FileCompletion;
-	textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
+	inputRef?: React.RefObject<DraftInput | null>;
 	children?: React.ReactNode;
 }) {
 	// The draft straight from the app's composer state, not through the screen's dock content: that arrives a layout
-	// effect after a keystroke, so the controlled textarea rendered the previous text first, which put the caret at the
-	// end on every keystroke and broke a phone keyboard's composition (its first tap on Send only closed the keyboard).
-	const { draft, setDraft, registerTextarea } = useComposerState();
-	const ownRef = useRef<HTMLTextAreaElement>(null);
-	const textarea = textareaRef ?? ownRef;
-	// The app's composer state focuses it on request (`focus`): opening a session, a reply, restored text.
-	const ref = useCallback(
-		(element: HTMLTextAreaElement | null) => {
-			textarea.current = element;
-			registerTextarea(element);
-		},
-		[textarea, registerTextarea],
-	);
-	// biome-ignore lint/correctness/useExhaustiveDependencies: resizing follows the rendered draft, as in Pi Mobile.
-	useLayoutEffect(() => {
-		const element = textarea.current;
-		if (!element) return;
-		element.style.height = "auto";
-		element.style.overflowY = "hidden";
-		element.style.height = `${Math.min(element.scrollHeight + 1, 200)}px`;
-		element.style.overflowY = element.scrollHeight > element.clientHeight ? "auto" : "hidden";
-	}, [draft]);
-	const files = attaching?.files ?? [];
-	const content = draft.trim() !== "" || files.length > 0;
+	// effect after a keystroke, so the input rendered the previous text first, which put the caret at the end on every
+	// keystroke and broke a phone keyboard's composition (its first tap on Send only closed the keyboard).
+	const { draftKey, draft, setDraft, registerInput, files } = useComposerState();
+	// Files travel as references in the text, so a draft with only pills has text too.
+	const content = draft.trim() !== "";
+	const [choosing, setChoosing] = useState(false);
+	const choices = alternate && content && !disabled ? [send, alternate] : undefined;
+	const offered = choices !== undefined;
+	// The menu closes when its choices go (sent, no way to branch now).
+	useEffect(() => {
+		if (!offered) setChoosing(false);
+	}, [offered]);
+	const sendButton = useRef<HTMLButtonElement>(null);
+	const press = useLongPress(() => {
+		if (offered) setChoosing(true);
+	});
+	const pointer = usePointerKind();
+	// Opened from the keyboard or a mouse, the menu's first item takes the focus (no trigger tells Elanor's menu how it
+	// opened); a touch leaves it on the menu.
+	const popup = useRef<HTMLDivElement>(null);
+	const focusFirst = useRef(false);
+	const openFromKeys = () => {
+		focusFirst.current = true;
+		setChoosing(true);
+	};
 	return (
 		<form
 			className="composer"
@@ -387,7 +450,7 @@ function Composer({
 			onSubmit={(event) => {
 				event.preventDefault();
 				// A form in a sheet a composer control opened (chat-mode's name) is a React child: its submit bubbles here.
-				if (event.target === event.currentTarget) onSend();
+				if (event.target === event.currentTarget) send.run();
 			}}
 		>
 			{replying && (
@@ -400,35 +463,16 @@ function Composer({
 					</button>
 				</div>
 			)}
-			{files.length > 0 && (
-				<div className="attachments">
-					{files.map((file) => (
-						<span key={file.key} className="attachment">
-							{file.preview ? <img src={file.preview} alt="" /> : <AttachIcon />}
-							<span className="attachment-name">{file.file.name}</span>
-							<button
-								type="button"
-								aria-label={`Remove ${file.file.name}`}
-								onClick={() => attaching?.remove(file)}
-							>
-								<CloseIcon />
-							</button>
-						</span>
-					))}
-				</div>
-			)}
 			{completion && <FileCompletionPopover completion={completion} />}
-			<textarea
-				ref={ref}
-				rows={1}
-				value={draft}
-				placeholder={busy ? (steer ? "Steer the current run…" : "Queue a follow-up…") : "Message Pi…"}
-				aria-label="Message"
-				onChange={(event) => {
-					setDraft(event.target.value);
-					completion?.update();
-				}}
-				onClick={() => completion?.update()}
+			<DraftEditor
+				scope={draftKey}
+				draft={draft}
+				setDraft={setDraft}
+				files={files}
+				register={registerInput}
+				{...(inputRef ? { inputRef } : {})}
+				placeholder={busy ? "Steer the current run…" : "Message Pi…"}
+				onEdit={() => completion?.update()}
 				onPaste={(event) => {
 					if (!attaching) return;
 					const images = pastedImages(event.clipboardData);
@@ -450,7 +494,8 @@ function Composer({
 					}
 					if (event.key === "Enter" && !event.shiftKey && window.matchMedia("(pointer: fine)").matches) {
 						event.preventDefault();
-						onSend();
+						// Without another way here (a guest, a subagent), Alt+Enter sends as Enter does.
+						(event.altKey && alternate && !disabled ? alternate : send).run();
 					}
 				}}
 			/>
@@ -469,16 +514,6 @@ function Composer({
 						/>
 					</label>
 				)}
-				{busy && (
-					<button
-						type="button"
-						className={`chip toggle ${steer ? "on" : ""}`}
-						aria-pressed={steer}
-						onClick={() => setSteer(!steer)}
-					>
-						Steer
-					</button>
-				)}
 				{children}
 				<span className="spacer" />
 				{busy && onStop && (
@@ -486,8 +521,72 @@ function Composer({
 						<StopIcon />
 					</button>
 				)}
+				{choices && (
+					// Elanor's menu, opened by Send's own gestures (a trigger would open on the click that sends). It takes the
+					// focus and gives it back when it closes.
+					<Menu.Root
+						open={choosing}
+						onOpenChange={setChoosing}
+						onOpenChangeComplete={(open) => {
+							if (open && focusFirst.current)
+								popup.current?.querySelector<HTMLElement>("[role=menuitem]")?.focus();
+							focusFirst.current = false;
+						}}
+						modal={false}
+					>
+						<Menu.Portal>
+							<Menu.Positioner className="send-menu" anchor={sendButton} side="top" align="end" sideOffset={4}>
+								<Menu.Popup ref={popup} className="send-options" aria-label="Ways to send">
+									{choices.map((choice, index) => (
+										<Menu.Item
+											key={choice.label}
+											onClick={choice.run}
+											// A touch-only device sends with the button, never with Enter (onKeyDown above).
+											endAdornment={
+												pointer !== "touch" && (
+													<KeyboardShortcut>
+														{index === 0 ? (
+															<KeyboardKey>Enter</KeyboardKey>
+														) : (
+															<>
+																<KeyboardKey>{ALT_KEY}</KeyboardKey>+<KeyboardKey>Enter</KeyboardKey>
+															</>
+														)}
+													</KeyboardShortcut>
+												)
+											}
+										>
+											{choice.label}
+										</Menu.Item>
+									))}
+								</Menu.Popup>
+							</Menu.Positioner>
+						</Menu.Portal>
+					</Menu.Root>
+				)}
 				{(!busy || content) && (
-					<button type="submit" className="round send" aria-label="Send" disabled={!content || disabled}>
+					<button
+						ref={sendButton}
+						type="submit"
+						className="round send"
+						aria-label="Send"
+						title={choices ? `${send.label} (${moreVerb(pointer)} for more)` : send.label}
+						disabled={!content || disabled}
+						{...(choices ? { "aria-haspopup": "menu" as const, "aria-expanded": choosing } : {})}
+						{...press.handlers}
+						onContextMenu={(event) => {
+							if (!choices) return;
+							event.preventDefault();
+							// Android's long press fires this too: the press opens the list once, and its touch makes no click.
+							if (press.touching()) press.fire();
+							else openFromKeys();
+						}}
+						onKeyDown={(event) => {
+							if (!choices || event.key !== "ArrowUp") return;
+							event.preventDefault();
+							openFromKeys();
+						}}
+					>
 						<SendIcon />
 					</button>
 				)}
@@ -511,7 +610,7 @@ function keepComposerFocus(event: React.PointerEvent<HTMLFormElement>): void {
 }
 
 /** The composer's settings from the screen in the frame; the frame owns its textarea (`Frame.composer`). */
-type ComposerProps = Omit<Parameters<typeof Composer>[0], "textareaRef">;
+type ComposerProps = Omit<Parameters<typeof Composer>[0], "inputRef">;
 
 /**
  * What the chat's dock shows for the screen in the frame: a bar above (a subagent's), and the composer's place with the
@@ -523,8 +622,13 @@ type DockContent = {
 	readonly screen: string;
 	readonly above?: ReactNode;
 	readonly composer?: { readonly toBottom?: ReactNode } & (
-		| { readonly bar: ReactNode }
-		| { readonly queued?: ReactNode; readonly props: ComposerProps; readonly footer: ReactNode }
+		| { readonly kind: "bar"; readonly bar: ReactNode }
+		| {
+				readonly kind: "composer";
+				readonly queued?: ReactNode;
+				readonly props: ComposerProps;
+				readonly footer: ReactNode;
+		  }
 	);
 };
 
@@ -553,7 +657,7 @@ type Frame = {
 	readonly view: HTMLDivElement | null;
 	readonly dock: HTMLDivElement | null;
 	readonly contents: DockContents;
-	readonly composer: React.RefObject<HTMLTextAreaElement | null>;
+	readonly composer: React.RefObject<DraftInput | null>;
 };
 const ChatFrame = createContext<Frame | undefined>(undefined);
 
@@ -596,12 +700,12 @@ function Dock({ frame, dockRef }: { frame: Frame; dockRef: (element: HTMLDivElem
 			{composer && (
 				<div className="composer-wrap">
 					{composer.toBottom}
-					{"bar" in composer ? (
+					{composer.kind === "bar" ? (
 						composer.bar
 					) : (
 						<>
 							{composer.queued}
-							<Composer {...composer.props} textareaRef={frame.composer} />
+							<Composer {...composer.props} inputRef={frame.composer} />
 							{composer.footer}
 						</>
 					)}
@@ -616,30 +720,21 @@ function TopBar({
 	child,
 	owner = false,
 	moving = false,
+	onAgentOptions,
 }: {
 	session?: Session;
 	child?: Child;
 	owner?: boolean;
 	/** The session is being moved (a relocation job runs). */
 	moving?: boolean;
+	/** Opens the viewed subagent's sheet (its actions), as the main conversation's dots open the Session sheet. */
+	onAgentOptions?: () => void;
 }) {
-	const connected = useConnected();
-	const nav = useNavigation();
-	const route = useRoute();
+	const offline = useOffline();
 	// Only the owner reads environments (`PageObjects.envs`): guests see the location without the sandbox lock.
 	const objects = usePageObjects();
 	const envs = useReadable(objects.envs?.envs);
 	const sandboxed = envs?.find((env) => env.name === session?.env)?.config.type === "gondolin";
-	// The project glyph the sidebar shows for this session (guests read no projects: the path's own glyph).
-	const kept = keptIn(objects.projects, "owner");
-	const projects = useReadable(kept?.projects);
-	const memberships = useReadable(kept?.sessions);
-	const glyph = session && (
-		<GlyphIcon
-			seed={placeSeed(projects ?? [], session.env ?? null, session.cwd, memberships?.[session.id])}
-			size={11}
-		/>
-	);
 	const lock = sandboxed && (
 		<span className="title-lock">
 			<LockIcon size={11} />
@@ -651,17 +746,14 @@ function TopBar({
 				<MenuIcon />
 				<Slot name="menu-badge" />
 			</button>
+			<SlotList prefix="topbar-start" />
 			<div className="title">
 				{child ? (
 					<>
 						<h1>
 							<span className="sub-tag">{child.kind === "agent" ? "agent" : "subagent"}</span> {child.name}
 						</h1>
-						<button
-							type="button"
-							className="crumb"
-							onClick={() => session && void nav.backOrPush(conversationRoute(route, session.id, session.main))}
-						>
+						<button type="button" className="crumb" onClick={() => session && openMain(session.id, session.main)}>
 							← {session?.title}
 						</button>
 					</>
@@ -681,33 +773,35 @@ function TopBar({
 									) : (
 										<>
 											{lock}
-											{glyph}
 											{locationLabel(session.env, session.cwd)}
 										</>
 									)}
 								</button>
 							) : (
-								<p>
-									{glyph}
-									{locationLabel(session.env, session.cwd)}
-								</p>
+								<p>{locationLabel(session.env, session.cwd)}</p>
 							))}
 					</>
 				)}
 			</div>
-			{!connected && <span className="offline">Offline</span>}
+			{offline && <span className="offline">Offline</span>}
 			<Slot name="view-actions" />
 			<Slot name="artifact-actions" />
+			<Slot name="tree-actions" />
 			<Slot name="terminal-actions" />
 			<Slot name="workspace-actions" />
 			<Slot name="session-options" />
+			{onAgentOptions && (
+				<button type="button" className="icon-button" aria-label="Subagent options" onClick={onAgentOptions}>
+					<MoreIcon />
+				</button>
+			)}
 			<Slot name="session-actions" />
 		</header>
 	);
 }
 
 /** The viewed conversation's transcript (see `TranscriptStore`), and its store. */
-function useTranscriptPages(key: string, chat: Held<typeof Chat> | undefined) {
+function useTranscriptPages(key: string, chat: Ref<typeof Chat> | undefined) {
 	const host = useHost();
 	const store = chat
 		? transcriptOf(host, key, { view: chat.view, entries: (query) => chat.entries(query, BACKGROUND_CONTEXT) })
@@ -784,6 +878,55 @@ function viewTarget(
 		: undefined;
 }
 
+/**
+ * The bar above the main conversation's composer while the session's subagents or one-shot agents run: pi's dots and
+ * their names, each opening its conversation. The main conversation idle shows no wheel, so this says work goes on.
+ */
+function RunningAgents({ agents, onOpen }: { agents: readonly Child[]; onOpen: (conversation: number) => void }) {
+	return (
+		<div className="composer-wrap subagent-wrap">
+			<div className="subagent-bar running-agents">
+				<PiDots />
+				<span className="running-agents-names">
+					{agents.length > 1 ? `${agents.length} agents running: ` : "Running: "}
+					{agents.map((agent, index) => (
+						<Fragment key={agent.conversationId}>
+							{index > 0 && ", "}
+							<button type="button" className="running-agent" onClick={() => onOpen(agent.conversationId)}>
+								{agent.name}
+							</button>
+						</Fragment>
+					))}
+				</span>
+			</div>
+		</div>
+	);
+}
+
+/**
+ * Forgets what this device kept of sessions the server no longer has (deleted elsewhere), once the listed sessions
+ * change. Apart from the chat, which reads its own session's entry only (`useSelected`).
+ */
+function KeptSessions() {
+	const listed = useReadable(liveWith(usePageObjects().sessions, "sessions")?.sessions);
+	const kept = useRef<ReadonlySet<string>>(new Set());
+	useEffect(() => {
+		if (!listed) return;
+		const ids = new Set(listed.map((entry) => entry.id));
+		// Most changes are a session's activity: the same sessions, nothing to forget.
+		if (ids.size === kept.current.size && [...ids].every((id) => kept.current.has(id))) return;
+		kept.current = ids;
+		void keepSessions(ids);
+	}, [listed]);
+	return null;
+}
+
+/** The directory picker of the chat's location: recent folders from the listed sessions, read only while it shows. */
+function SessionsDirectoryPicker(props: Omit<ComponentProps<typeof DirectoryPicker>, "sessions">) {
+	const listed = useReadable(liveWith(usePageObjects().sessions, "sessions")?.sessions);
+	return <DirectoryPicker {...props} sessions={listed} />;
+}
+
 function SessionChat({ sessionId, conversationId }: { sessionId: string; conversationId: number }) {
 	const nav = useNavigation();
 	const openConversation = useCallback(
@@ -821,24 +964,26 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 	const host = useHost();
 	const objects = usePageObjects();
 	// The catalog as the owner or a guest sees it (`worker` is a session worker's).
-	const sessions = liveIn(objects.sessions, "owner", "guest");
-	const listed = useReadable(sessions?.sessions);
-	const session = listed?.find((entry) => entry.id === sessionId);
+	const sessions = liveWith(objects.sessions, "sessions");
+	// This session's entry only (null: not listed): a change of another session's leaves the chat alone. Many subagents
+	// working change the list, the subagents and the statuses several times a second.
+	const listedHere = useSelected(sessions?.sessions, (list) => list.find((entry) => entry.id === sessionId) ?? null);
+	const session = listedHere ?? undefined;
 	// A session archived or removed elsewhere while viewed: the new-session screen replaces it, and the toast says why
 	// (Pi Mobile's attach errors). Archiving from this view navigates first, so it never shows here.
 	const { setError: toast } = useComposerState();
 	useEffect(() => {
 		const current = nav.route;
-		if (listed && (!session || session.archivedAt !== null) && current.session === sessionId) {
+		if (listedHere !== undefined && (!session || session.archivedAt !== null) && current.session === sessionId) {
 			// What this device kept of a session the server no longer has goes with it (an archived one stays).
 			if (!session) void forgetSession(sessionId);
 			toast(session ? "Session is archived" : "Session not found");
 			void nav.replace(NEW_SESSION, current);
 		}
-	}, [listed, session, nav, sessionId, toast]);
+	}, [listedHere, session, nav, sessionId, toast]);
 	// Who this browser is, as the server last said: kept while reconnecting (`useOwner`), so the composer stays.
 	const { access } = objects;
-	const liveGrant = useReadable(liveIn(access, "guest")?.grant);
+	const liveGrant = useReadable(liveWith(access, "grant")?.grant);
 	const owner = useOwner();
 	const lastGrant = useRef(liveGrant);
 	// Taken while the object is live, a removed grant (null) included.
@@ -846,31 +991,38 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 	const grant = owner ? undefined : lastGrant.current;
 	const { fail } = useComposerState();
 	const [resources, setDefault] = useModelResources(fail);
-	const subagents = liveIn(objects.subagents, "reader");
-	const children = useReadable(subagents?.children);
-	const child = children?.[sessionId]?.find((entry) => entry.conversationId === conversationId);
+	const subagents = liveWith(objects.subagents, "children");
+	// This session's subagents (empty: none; undefined: not known yet).
+	const agents = useSelected(subagents?.children, (children) => children[sessionId] ?? NO_AGENTS);
+	const child = agents?.find((entry) => entry.conversationId === conversationId);
 	// A code mode script's one-shot agent: read-only, opened from the script's tool card.
 	const oneShot = child?.kind === "agent";
-	useCommandRouteTarget(viewTarget(session, conversationId, child));
+	const target = viewTarget(session, conversationId, child);
+	useCommandRouteTarget(target);
 	// Where the viewed conversation works: a subagent may have its own location (e.g. a git worktree, or another machine).
 	const viewLocation = conversationLocation(session, child);
 	const viewCwd = viewLocation?.cwd;
-	const oneShots = useMemo(
-		() =>
-			new Map(
-				(children?.[sessionId] ?? []).flatMap((agent) =>
-					agent.kind === "agent" && agent.callId ? [[agent.callId, agent.conversationId] as const] : [],
-				),
+	// The same map while the one-shot agents stay: their tool cards read it (a context), the other subagents change.
+	const madeOneShots = useRef<ReadonlyMap<string, number>>(new Map());
+	const oneShots = useMemo(() => {
+		const made = new Map(
+			(agents ?? []).flatMap((agent) =>
+				agent.kind === "agent" && agent.callId ? [[agent.callId, agent.conversationId] as const] : [],
 			),
-		[children, sessionId],
-	);
+		);
+		const before = madeOneShots.current;
+		if (made.size === before.size && [...made].every(([call, conversation]) => before.get(call) === conversation))
+			return before;
+		madeOneShots.current = made;
+		return made;
+	}, [agents]);
 	// Only subagents and the main conversation are shown: an earlier `/tree` branch (another device switched, or a link
 	// from before) and unknown conversations open the main one.
 	const main = session?.main;
 	useEffect(() => {
 		const current = nav.route;
 		if (
-			children &&
+			agents &&
 			main !== undefined &&
 			conversationId !== main &&
 			!child &&
@@ -878,9 +1030,19 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 			current.conversation === conversationId
 		)
 			void nav.replace(conversationRoute(current, sessionId, main), current);
-	}, [children, child, conversationId, main, nav, sessionId]);
-	const workers = liveIn(objects.status, "reader");
-	const workerError = useReadable(workers?.statuses)?.[sessionId]?.error;
+	}, [agents, child, conversationId, main, nav, sessionId]);
+	const workers = liveWith(objects.status, "statuses");
+	const worker = useSelected(workers?.statuses, (statuses) => statuses[sessionId]);
+	const workerError = worker?.error;
+	// The session's other agents that run while its main conversation shows (the main one's own work is in its transcript).
+	const busyAgents = worker?.busy;
+	const runningAgents = useMemo(
+		() =>
+			main === conversationId && busyAgents?.length
+				? (agents ?? []).filter((agent) => busyAgents.includes(agent.conversationId))
+				: [],
+		[main, conversationId, busyAgents, agents],
+	);
 	const [activationError, setActivationError] = useState<string>();
 	const failure = workerError ?? activationError;
 	// A rejected reference is released rather than repeatedly asking a broken worker to start. Chat lingers
@@ -914,28 +1076,23 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 	// The conversation as kept on this device (the owner's; conversation-cache.ts): shown until the live view arrives.
 	const cacheKey = `${sessionId}#${conversationId}`;
 	const kept = useKept(cacheKey, owner);
-	// Sessions the server no longer has (deleted elsewhere) are not kept on this device either.
-	useEffect(() => {
-		if (owner && listed) void keepSessions(new Set(listed.map((entry) => entry.id)));
-	}, [owner, listed]);
 	// The window as the server or this device has it (its newest entries); the transcript holds more (`pages`).
 	const view = liveView ?? kept?.view;
-	const participant = status === "live" && chat?.variant === "participant";
 	// The members only a participant has (send, stop, queue edits, configure).
-	const writer = liveIn(chat, "participant");
+	const writer = liveWith(chat, ...CHAT_PARTICIPANT);
+	const participant = writer !== undefined;
 	// Who may write decides what shows (as Pi Mobile's `canWrite`), not whether the chat object is live yet: during a
 	// load, a cold start or a reconnect the composer stays and only Send waits.
 	const canWrite = owner || grantMode(grant, sessionId) === "full";
 	// Held with the view, not once the subagent list names the child: Archive works right after load.
 	const subagentControl = useObject(SubagentControl, canWrite ? { session: sessionId } : undefined);
-	// The bar's archived mark flips at the tap.
+	// The sheet's Archive and Restore flip at the tap.
 	const [archived, archive] = useOptimisticCall(child?.archived ?? false, (_, next: boolean) => next, fail);
 	const composer = useComposerState();
 	const {
 		draft,
 		setDraft,
-		steer,
-		setSteer,
+		setDraftAt,
 		setError,
 		files,
 		setFiles,
@@ -952,21 +1109,23 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 	// reaches the session row (whose `main` moves this view) before its result; a user message's text fills the composer.
 	const branchFrom = useCallback(
 		(entry: number) => {
+			// The reader may open another screen meanwhile: the switch then leaves the route alone.
+			const from = nav.route;
 			const held = host.hold(SessionTree, { session: sessionId }, BACKGROUND_CONTEXT);
 			whenLive(held)
 				.then(() => {
-					const tree = liveIn(held, "owner");
+					const tree = liveWith(held);
 					if (!tree) throw new Error("Only the owner branches the session");
 					return tree.navigate({ entry }, BACKGROUND_CONTEXT);
 				})
 				.then(({ conversation, text }) => {
-					if (text !== null) setDraft(text);
-					void nav.replace(conversationRoute(nav.route, sessionId, conversation));
+					if (text !== null) setDraftAt(conversationKey({ session: sessionId, conversation }), text);
+					void nav.replace(conversationRoute(from, sessionId, conversation), from);
 				})
 				.catch((reason: unknown) => setError(errorText(reason)))
 				.finally(() => held.release());
 		},
-		[host, nav, sessionId, setDraft, setError],
+		[host, nav, sessionId, setDraftAt, setError],
 	);
 	const canBranch = owner && conversationId === session?.main;
 	// Replies exist while a plugin allows them here (chat-mode, in chat mode); the reply action fills the composer.
@@ -991,8 +1150,8 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 	const clients = useReadable(metrics?.clients) ?? 0;
 	const usage = useReadable(metrics?.usage) ?? undefined;
 	const cwdSheet = useSheet("cwd");
-	const modelSheet = useSheet("model");
 	const costSheet = useSheet("cost");
+	const agentSheet = useSheet("subagent");
 	/**
 	 * Restored text goes into the composer, which takes the focus, as in Pi Mobile; sending it again is a new message
 	 * (each send has its own request ID). Stop and others' withdrawals put it before the draft, a queue edit after.
@@ -1117,25 +1276,83 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 	 * the outbox delivers it when it can (outbox.ts). Sending keeps the reader's scroll position; the scroll-down button
 	 * follows the answer when wanted.
 	 */
-	const send = () => {
+	const send = (whenBusy: "steer" | "followUp") => {
 		const text = draft.trim();
-		if ((!text && !files.length) || !canWrite) return;
+		if (!text || !canWrite) return;
 		lightTap();
 		setStopped(undefined);
 		const id = crypto.randomUUID();
 		outbox.add({
 			id,
 			text,
-			files: [...files],
-			whenBusy: steer ? "steer" : "followUp",
+			files: referencedFiles(text, files),
+			whenBusy,
 			...(replying ? { replyTo: replying } : {}),
-			item: outgoingItem(id, text, files, author ?? (owner ? OWNER_AUTHOR : undefined)),
+			item: outgoingItem(id, text, author ?? (owner ? OWNER_AUTHOR : undefined)),
 		});
+		fileCompletion.reset();
 		setDraft("");
 		setFiles([]);
 		setReplyTo(undefined);
-		setSteer(true);
 	};
+	/**
+	 * Sends the composer's message in a new branch (docs/tree.md): the worker forks this conversation at its end and
+	 * makes the fork the main one (`SessionTree.branch`, labelled with the message); the message then goes to the fork's
+	 * outbox and the view follows. This conversation keeps ending where it did. A refused branch puts the message back.
+	 */
+	const sendInBranch = () => {
+		const text = draft.trim();
+		if (!text) return;
+		lightTap();
+		setStopped(undefined);
+		const picked = referencedFiles(text, files);
+		fileCompletion.reset();
+		setDraft("");
+		setFiles([]);
+		setReplyTo(undefined);
+		const from = nav.route;
+		const held = host.hold(SessionTree, { session: sessionId }, BACKGROUND_CONTEXT);
+		whenLive(held)
+			.then(() => {
+				const tree = liveWith(held);
+				if (!tree) throw new Error("Only the owner branches the session");
+				const label = plainReferences(text);
+				return tree.branch({ conversation: conversationId, label }, BACKGROUND_CONTEXT);
+			})
+			.then(({ conversation }) => {
+				const id = crypto.randomUUID();
+				outboxOf(`${sessionId}#${conversation}`).add({
+					id,
+					text,
+					files: picked,
+					whenBusy: "steer",
+					item: outgoingItem(id, text, author ?? OWNER_AUTHOR),
+				});
+				void nav.replace(conversationRoute(from, sessionId, conversation), from);
+			})
+			.catch((reason: unknown) => {
+				restore([text]);
+				setFiles((current) => [...picked, ...current]);
+				setError(errorText(reason));
+			})
+			.finally(() => held.release());
+	};
+	// Idle, the other way to send is a new branch: the owner, in the main conversation, once it has entries. While a
+	// run is busy, Send steers it and the other way queues a follow-up.
+	const branchable = canBranch && known && newestEntry > 0;
+	const branching = useMemo(
+		() => (canBranch ? { from: branchFrom, end: newestEntry } : undefined),
+		[canBranch, branchFrom, newestEntry],
+	);
+	const sends: { send: SendChoice; alternate?: SendChoice } = busy
+		? {
+				send: { label: "Steer", run: () => send("steer") },
+				alternate: { label: "Follow up", run: () => send("followUp") },
+			}
+		: {
+				send: { label: "Send", run: () => send("steer") },
+				...(branchable ? { alternate: { label: "Send in a new branch", run: sendInBranch } } : {}),
+			};
 	// The outbox sends while this conversation's chat object is live; the latest values, for its sender.
 	const latest = useRef({ chat: writer, host, sessionId, conversationId, busy });
 	latest.current = { chat: writer, host, sessionId, conversationId, busy };
@@ -1164,16 +1381,21 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 						return file.uploaded;
 					}),
 				);
+				// The references name the picked files by their keys; the session knows them by their upload IDs. The other
+				// references are uploads already (a message brought back by Edit or from the queue): they go as they are.
+				const uploads = new Map(message.files.map((file, index) => [file.key, attachments[index]!]));
+				const referenced = renameReferences(message.text, (key) => uploads.get(key) ?? key);
+				const ids = [...new Set(fileReferences(referenced).map((reference) => reference.id))];
 				// `/template args` and `/skill:name args` expand on the session worker first (10.8).
-				const text = message.text.startsWith("/")
-					? await expandComposerText(client, session, conversation, message.text)
-					: message.text;
+				const text = referenced.startsWith("/")
+					? await expandComposerText(client, session, conversation, referenced)
+					: referenced;
 				const { submissionId } = await current.send(
 					{
 						text,
 						requestId: message.id,
 						whenBusy: message.whenBusy,
-						...(attachments.length ? { attachments } : {}),
+						...(ids.length ? { attachments: ids } : {}),
 						...(message.replyTo ? { replyTo: message.replyTo.entryId } : {}),
 					},
 					BACKGROUND_CONTEXT,
@@ -1268,7 +1490,7 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 	);
 	// A move is long work (a job): the top bar says "Moving…" from the tap until the job is done; a refused move
 	// (a busy session) shows as a failed operation in the sidebar.
-	const operations = useReadable(liveIn(sessions, "owner")?.operations);
+	const operations = useReadable(liveWith(sessions, ...SESSIONS_OWNER)?.operations);
 	const moveRunning =
 		operations?.some(
 			(operation) =>
@@ -1293,8 +1515,19 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 		(items, submissionId: number) => items.filter((item) => item.id !== submissionId),
 		fail,
 	);
+	// The menu's model pages and commands change the model through here, so the footer shows it at once; before the
+	// chat is live the change goes through a hold of its own.
+	useModelScreen(owner ? target : undefined, choice, {
+		choose: (next) =>
+			chooseModel(next, () =>
+				writer ? writer.configure(next, BACKGROUND_CONTEXT) : configure(host, sessionId, conversationId, next),
+			),
+		makeDefault: () => {
+			if (choice) setDefault(choice);
+		},
+	});
 	const modelControl = owner ? (
-		<ModelControl resources={resources} {...(choice ? { choice } : {})} />
+		<ModelControls resources={resources} choice={choice} target={target} onDefault={setDefault} />
 	) : (
 		<span className="model-control static">{grant?.name} · guest</span>
 	);
@@ -1321,39 +1554,14 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 			<DownIcon />
 		</button>
 	);
-	// The dock (`Dock`): a subagent's bar above, then the composer, or a bar in its place for those who may not write.
-	const subagentBar = child && (
+	// The dock (`Dock`): a one-shot agent's bar above (it has no composer), then the composer, or a bar in its place for
+	// those who may not write.
+	const subagentBar = oneShot && (
 		<div className="composer-wrap subagent-wrap">
-			{/* A one-shot view has no composer, which otherwise carries this button. */}
-			{oneShot && toBottom}
+			{toBottom}
 			<div className="subagent-bar">
-				<span>
-					{oneShot ? "One-shot agent of a script · read-only · " : ""}
-					Tools: {child.tools.join(", ") || "none"}
-					{!oneShot && viewLocation && ` · in ${locationLabel(viewLocation.env, viewLocation.cwd)}`}
-					{!oneShot && !child.location && " · follows the session"}
-					{archived ? " · archived" : ""}
-				</span>
-				{canWrite && !oneShot && subagentControl && (
-					<button
-						type="button"
-						className="text-action"
-						title={
-							archived ? "Show it in the sidebar again" : "Stop it and move it to the sidebar's archived row"
-						}
-						onClick={() =>
-							archive(!archived, () =>
-								subagentControl.archive(
-									{ conversation: child.conversationId, archived: !archived },
-									BACKGROUND_CONTEXT,
-								),
-							)
-						}
-					>
-						{archived ? "Restore" : "Archive"}
-					</button>
-				)}
-				{canWrite && oneShot && busy && (
+				<span>One-shot agent of a script · read-only</span>
+				{canWrite && busy && (
 					<button type="button" className="round stop" aria-label="Stop" onClick={stop}>
 						<StopIcon />
 					</button>
@@ -1361,6 +1569,8 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 			</div>
 		</div>
 	);
+	// A subagent's actions, in its sheet behind the top bar's dots.
+	const agentActions = canWrite && child && !oneShot && subagentControl ? { child, subagentControl } : undefined;
 	const readOnlyBar = (!canWrite || failure) && (
 		<div className="subagent-bar">
 			<span>{failure ? "Session unavailable" : grant ? `Joined as ${grant.name} · read-only` : "Connecting…"}</span>
@@ -1380,7 +1590,7 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 							setFiles((current) => [...current, ...message.files]);
 						}}
 					>
-						<span>{message.whenBusy === "steer" ? "Steer" : "Queued"}</span> {message.text}
+						<span>{message.whenBusy === "steer" ? "Steer" : "Queued"}</span> {plainReferences(message.text)}
 					</button>
 					<button
 						type="button"
@@ -1409,7 +1619,7 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 							})
 						}
 					>
-						<span>{item.mode === "steer" ? "Steer" : "Queued"}</span> {item.text}
+						<span>{item.mode === "steer" ? "Steer" : "Queued"}</span> {plainReferences(item.text)}
 					</button>
 					<button
 						type="button"
@@ -1428,23 +1638,24 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 	const place = useChatScreen(
 		{
 			screen: conversationKey({ session: sessionId, conversation: conversationId }),
-			above: subagentBar,
+			above:
+				subagentBar ||
+				(runningAgents.length > 0 && <RunningAgents agents={runningAgents} onOpen={openConversation} />),
 			// A one-shot agent's view has no composer: its bar above has the Stop.
 			...(oneShot && canWrite
 				? {}
 				: {
 						composer: readOnlyBar
 							? // As in Pi Mobile, the read-only bar has no scroll-down button.
-								{ bar: readOnlyBar }
+								{ kind: "bar", bar: readOnlyBar }
 							: {
+									kind: "composer",
 									toBottom,
 									queued: queuedRows,
 									props: {
 										busy,
-										steer,
-										setSteer,
 										disabled: copyTarget,
-										onSend: send,
+										...sends,
 										onStop: stop,
 										attaching,
 										completion: fileCompletion,
@@ -1461,32 +1672,46 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 	);
 	return (
 		<>
-			<TopBar session={session} child={child} owner={owner} moving={moving} />
+			<TopBar
+				session={session}
+				child={child}
+				owner={owner}
+				moving={moving}
+				{...(agentActions ? { onAgentOptions: () => openLayer({ kind: "sheet", name: "subagent" }) } : {})}
+			/>
+			{agentSheet && agentActions && (
+				<Sheet title="Subagent" onClose={closeLayers}>
+					<div className="list">
+						<button
+							type="button"
+							className={`row-button ${archived ? "" : "danger"}`}
+							onClick={() => {
+								closeLayers();
+								archive(!archived, () =>
+									agentActions.subagentControl.archive(
+										{ conversation: agentActions.child.conversationId, archived: !archived },
+										BACKGROUND_CONTEXT,
+									),
+								);
+							}}
+						>
+							<span>{archived ? "Restore" : "Archive"}</span>
+						</button>
+					</div>
+				</Sheet>
+			)}
+			{owner && <KeptSessions />}
 			{cwdSheet && owner && session && (
-				<DirectoryPicker
+				<SessionsDirectoryPicker
 					value={session.cwd}
 					env={session.env ?? null}
 					moving={{ env: session.env ?? null }}
-					recent={(env) => [
-						...new Set((listed ?? []).filter((row) => (row.env ?? null) === env).map((row) => row.cwd)),
-					]}
 					onClose={closeLayers}
 					onChange={(env, cwd) => {
-						const catalog = liveIn(sessions, "owner");
+						const catalog = liveWith(sessions, ...SESSIONS_OWNER);
 						if (catalog) relocate(true, () => catalog.relocate({ id: sessionId, env, cwd }, BACKGROUND_CONTEXT));
 						closeLayers();
 					}}
-				/>
-			)}
-			{modelSheet && owner && (
-				<ModelPicker
-					resources={resources}
-					value={choice}
-					onChange={(next) => {
-						if (writer) chooseModel(next, () => writer.configure(next, BACKGROUND_CONTEXT));
-					}}
-					onDefault={setDefault}
-					onClose={closeLayers}
 				/>
 			)}
 			{costSheet && (
@@ -1545,7 +1770,7 @@ function SessionChat({ sessionId, conversationId }: { sessionId: string; convers
 												<OpenWorkspaceFile.Provider value={canWrite ? openWorkspaceFile : undefined}>
 													<OpenTerminal.Provider value={owner ? openTerminal : undefined}>
 														<ReplyTo.Provider value={participant && canReply ? startReply : undefined}>
-															<BranchFrom.Provider value={canBranch ? branchFrom : undefined}>
+															<BranchFrom.Provider value={branching}>
 																<RevealEntry.Provider value={reveal}>
 																	<FillGap.Provider value={fillGap}>
 																		<Messages
@@ -1602,9 +1827,9 @@ function NewSession() {
 	const host = useHost();
 	const owner = useOwner();
 	const catalog = usePageObjects().sessions;
-	const listed = useReadable(liveIn(catalog, "owner", "guest")?.sessions);
+	const listed = useReadable(liveWith(catalog, "sessions")?.sessions);
 	// Only the owner creates sessions.
-	const sessions = liveIn(catalog, "owner");
+	const sessions = liveWith(catalog, ...SESSIONS_OWNER);
 	const [resources, setDefault] = useModelResources(useComposerState().fail);
 	const recent = useMemo(() => (listed ?? []).toSorted((a, b) => b.updatedAt - a.updatedAt), [listed]);
 	const {
@@ -1615,17 +1840,25 @@ function NewSession() {
 		choice: selectedChoice,
 		setChoice,
 	} = useNewSessionState();
+	// Unless chosen, the session starts where the latest session that is not archived works: the first of the recent
+	// folders the folder button lists.
+	const latest = recent.find((session) => session.archivedAt === null);
 	const location =
-		selectedLocation ?? (recent[0] ? { env: recent[0].env ?? null, cwd: recent[0].cwd } : { env: null, cwd: "~" });
+		selectedLocation ?? (latest ? { env: latest.env ?? null, cwd: latest.cwd } : { env: null, cwd: "~" });
 	const choice = newSessionChoice(selectedChoice, resources, recent[0]);
 	useCommandRouteTarget(NEW_SESSION_TARGET);
+	useModelScreen(owner ? NEW_SESSION_TARGET : undefined, choice, {
+		choose: setChoice,
+		makeDefault: () => {
+			if (choice) setDefault(choice);
+		},
+	});
 	const contextWindow = resources?.models.find(
 		(entry) => entry.provider === choice?.model.provider && entry.modelId === choice?.model.modelId,
 	)?.contextWindow;
 	const composer = useComposerState();
-	const { draft, setDraft, files, setFiles, setError, steer, setSteer, setStopped } = composer;
+	const { draft, setDraft, files, setFiles, setError, setStopped } = composer;
 	const cwdSheet = useSheet("cwd");
-	const modelSheet = useSheet("model");
 	const attaching = attachingOf(composer);
 	// The first messages, shown at once while the session is created (session-start.ts).
 	const start = useSyncExternalStore(sessionStart.subscribe, sessionStart.snapshot);
@@ -1639,9 +1872,9 @@ function NewSession() {
 	 */
 	const send = () => {
 		const text = draft.trim();
-		if ((!text && !files.length) || !owner) return;
+		if (!text || !owner) return;
 		if (!choice) {
-			openLayer({ kind: "sheet", name: "model" });
+			openCommandPage("models", NEW_SESSION_TARGET);
 			return;
 		}
 		lightTap();
@@ -1651,16 +1884,15 @@ function NewSession() {
 			{
 				id,
 				text,
-				files: [...files],
-				whenBusy: steer ? "steer" : "followUp",
-				item: outgoingItem(id, text, files, OWNER_AUTHOR),
+				files: referencedFiles(text, files),
+				whenBusy: "steer",
+				item: outgoingItem(id, text, OWNER_AUTHOR),
 			},
 			// The page chooses the session's ID: a retried creation answers the same session.
 			{ session: crypto.randomUUID(), location, choice, ...(join ? { join } : {}) },
 		);
 		setDraft("");
 		setFiles([]);
-		setSteer(true);
 	};
 	// The session is created while the owner's catalog is live; the session opens once it exists, if this screen still
 	// shows (the outbox delivers the messages whenever the session is opened).
@@ -1706,7 +1938,10 @@ function NewSession() {
 			created: (session) => {
 				// The next new session starts in no project unless its "+" is used again.
 				setJoin(undefined);
-				if (shownHere.current) navigate({ session }, { replace: true });
+				if (!shownHere.current) return;
+				// What was typed here meanwhile goes on in the session (its first conversation).
+				composer.moveDraft(conversationKey(NEW_SESSION), conversationKey({ session, conversation: 1 }));
+				navigate({ session }, { replace: true });
 			},
 			restore: (messages, error) => {
 				setDraft((current) => joinDraft(...messages.map((message) => message.text), current));
@@ -1715,7 +1950,7 @@ function NewSession() {
 			},
 		});
 		return () => sessionStart.connect(undefined);
-	}, [connected, sessions, host, setDraft, setFiles, setError, setJoin, composer.fail]);
+	}, [connected, sessions, host, setDraft, setFiles, setError, setJoin, composer.fail, composer.moveDraft]);
 	// Leaving the page loses a session not created yet: the browser asks first.
 	useEffect(() => {
 		if (!start) return;
@@ -1728,11 +1963,17 @@ function NewSession() {
 			screen: conversationKey(NEW_SESSION),
 			composer: owner
 				? {
-						props: { busy: false, steer, setSteer, disabled: false, onSend: send, attaching },
+						kind: "composer",
+						props: { busy: false, disabled: false, send: { label: "Send", run: send }, attaching },
 						footer: (
 							<div className="session-usage">
 								<div className="session-controls">
-									<ModelControl resources={resources} {...(choice ? { choice } : {})} />
+									<ModelControls
+										resources={resources}
+										choice={choice}
+										target={NEW_SESSION_TARGET}
+										onDefault={setDefault}
+									/>
 								</div>
 								{/* The session's context bar, empty: the dock keeps its height when Send opens the session. */}
 								<ContextUsage {...(contextWindow ? { used: 0, limit: contextWindow } : {})} />
@@ -1740,6 +1981,7 @@ function NewSession() {
 						),
 					}
 				: {
+						kind: "bar",
 						bar: (
 							<div className="subagent-bar">
 								<span>Connecting…</span>
@@ -1756,22 +1998,11 @@ function NewSession() {
 				<DirectoryPicker
 					value={location.cwd}
 					env={location.env}
-					recent={(env) => [
-						...new Set(recent.filter((session) => (session.env ?? null) === env).map((session) => session.cwd)),
-					]}
+					sessions={listed}
 					onChange={(env, cwd) => {
 						setLocation({ env, cwd });
 						closeLayers();
 					}}
-					onClose={closeLayers}
-				/>
-			)}
-			{modelSheet && owner && (
-				<ModelPicker
-					resources={resources}
-					value={choice}
-					onChange={setChoice}
-					onDefault={setDefault}
 					onClose={closeLayers}
 				/>
 			)}
@@ -1786,16 +2017,30 @@ function NewSession() {
 								<PiLogo />
 								<h2>What should Pi do?</h2>
 							</div>
-							<button
-								type="button"
-								className="cwd-pick"
-								onClick={() => openLayer(directoryPickerLayer(location.env, location.cwd))}
-							>
-								<FolderIcon />
-								<span>{locationLabel(location.env, location.cwd)}</span>
-								{join && <small className="cwd-join">in {join.label}</small>}
-								<ChevronIcon size={14} />
-							</button>
+							{/* The project the session joins, then where it starts: each opens its own picker. */}
+							<div className="new-session-choices">
+								{owner && (
+									<button
+										type="button"
+										className="project-pick"
+										aria-label={`Project: ${join?.label ?? "No project"}`}
+										onClick={() => openCommandPage("new-session-project", NEW_SESSION_TARGET)}
+									>
+										<ListIcon />
+										<span>{join?.label ?? "No project"}</span>
+										<ChevronIcon size={14} />
+									</button>
+								)}
+								<button
+									type="button"
+									className="cwd-pick"
+									onClick={() => openLayer(directoryPickerLayer(location.env, location.cwd))}
+								>
+									<FolderIcon />
+									<span>{locationLabel(location.env, location.cwd)}</span>
+									<ChevronIcon size={14} />
+								</button>
+							</div>
 							{owner && resources && !resources.credentials.length && (
 								<button
 									type="button"
@@ -1838,12 +2083,11 @@ function Main() {
 	const status = useObject(SessionStatus, {});
 	const models = useObject(Models, owner ? {} : undefined);
 	const envs = useObject(Envs, owner ? {} : undefined);
-	const projects = useObject(Projects, owner ? {} : undefined);
 	const objects = useMemo(
-		() => ({ sessions, access, subagents, status, models, envs, projects }),
-		[sessions, access, subagents, status, models, envs, projects],
+		() => ({ sessions, access, subagents, status, models, envs }),
+		[sessions, access, subagents, status, models, envs],
 	);
-	const grant = useReadable(liveIn(access, "guest")?.grant);
+	const grant = useReadable(liveWith(access, "grant")?.grant);
 	// A guest stays within the sessions shared with it; anywhere else it lands in the one shared or joined last.
 	useEffect(() => {
 		if (grant && !grantMode(grant, route.session)) void nav.replace(conversationRoute(route, grant.session), route);
@@ -1852,7 +2096,7 @@ function Main() {
 	const [view, setView] = useState<HTMLDivElement | null>(null);
 	const [dock, setDock] = useState<HTMLDivElement | null>(null);
 	const [contents] = useState(() => new DockContents());
-	const composer = useRef<HTMLTextAreaElement>(null);
+	const composer = useRef<DraftInput>(null);
 	const frame = useMemo(() => ({ view, dock, contents, composer }), [view, dock, contents]);
 	// A short link (`/s/<id>`) opens the session's main conversation as last known here: no hold of conversation 1
 	// first and no redirect after the catalog arrives (the conversation view corrects a stale guess).
