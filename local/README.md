@@ -8,6 +8,9 @@
 
 | 组件 | 说明 | 文档 |
 |---|---|---|
+| `agent-router/` | Pi 后台工具 dispatch_agents 接收 codex、catdesk 两个可选任务字符串。每次一批，独立工作结束后自动续答。需启用对应 ask 工具。退出、切换或重载会停止等待，CatDesk 桌面任务可能继续。 | [源码](agent-router/agent-router.ts) |
+| `ask-catdesk/` | Pi 经 macOS 会话链接委派 CatDesk 安全屋只读任务并回传。优先匹配已有会话的当前目录，备用 ~/catpaw-desk-workspace/temp。通过 ~/.pi/agent/extensions/ask-catdesk.ts 软链加载，修改后 /reload。取消仅停止等待。 | [源码](ask-catdesk/ask-catdesk.ts) |
+| `ask-codex/` | Pi 只读咨询 Codex，自动回传最终回答。每轮 2 次，每日 5 次（北京时间，按尝试计）。通过 ~/.pi/agent/extensions/ask-codex.ts 软链加载，修改后 /reload。 | [源码](ask-codex/ask-codex.ts) |
 | `blog-sync-local/` | 博文同步本地 skill(远程文章存档为 Markdown,英文转英中对照) | [SKILL.md](blog-sync-local/SKILL.md) |
 | `btw-extension/` | /btw 侧问扩展(agent 忙碌时独立 LLM 回答,不进会话历史;替代原 core 实现,免除 upstream 合并冲突) | [README.md](btw-extension/README.md) |
 | `caffeinebar/` | macOS 菜单栏防休眠开关(原生 Swift) | [README.md](caffeinebar/README.md) |
